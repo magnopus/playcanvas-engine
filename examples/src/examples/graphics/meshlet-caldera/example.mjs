@@ -22,6 +22,7 @@ import {
     CircleGeometry,
     Color,
     ContainerHandler,
+    EnvLighting,
     Entity,
     FILLMODE_FILL_WINDOW,
     Keyboard,
@@ -37,6 +38,8 @@ import {
     RenderComponentSystem,
     RESOLUTION_AUTO,
     SHADERPASS_WORLDNORMAL,
+    SSAOTYPE_COMBINE,
+    SSAOTYPE_NONE,
     ScriptComponentSystem,
     StandardMaterial,
     TONEMAP_ACES2,
@@ -217,19 +220,50 @@ cameraFrame.bloom.enabled = false;
 cameraFrame.update();
 app.on('destroy', () => cameraFrame.destroy());
 
-// a procedural sky lights the scene through its env-atlas; the sun disk sits where the light
-// shines from (its +Y). The sky is not handed the light, as it would recolour and re-aim it.
-const sky = new Entity('ProceduralSky');
-sky.addComponent('script');
-const skyScript = /** @type {ProceduralSky} */ (sky.script.create(ProceduralSky));
-const toSun = light.up;
-skyScript.elevation = Math.asin(toSun.y) * math.RAD_TO_DEG;
-skyScript.azimuth = Math.atan2(toSun.x, toSun.z) * math.RAD_TO_DEG;
-// the sky's share of the light, against the sun's intensity: brighter flattens the shading
-skyScript.luminance = 0.3;
-app.root.addChild(sky);
+// The sky lights the scene and reflects in it. Default: the pizzo_pernice HDR is the skybox and
+// the env-atlas for ambient and reflections. ?sky=procedural uses a procedural sky instead, which
+// lights the scene through its env-atlas; the sun disk sits where the light shines from (its +Y).
+if (params.get('sky') === 'procedural') {
+    const sky = new Entity('ProceduralSky');
+    sky.addComponent('script');
+    const skyScript = /** @type {ProceduralSky} */ (sky.script.create(ProceduralSky));
+    const toSun = light.up;
+    skyScript.elevation = Math.asin(toSun.y) * math.RAD_TO_DEG;
+    skyScript.azimuth = Math.atan2(toSun.x, toSun.z) * math.RAD_TO_DEG;
+    // the sky's share of the light, against the sun's intensity: brighter flattens the shading
+    skyScript.luminance = 0.3;
+    app.root.addChild(sky);
+} else {
+    const asset = new Asset('pizzo_pernice_4k.hdr', 'texture', { url: './assets/hdri/pizzo_pernice_4k.hdr' }, { mipmaps: false });
+    await new Promise((resolve, reject) => {
+        asset.once('load', resolve);
+        asset.once('error', reject);
+        app.assets.add(asset);
+        app.assets.load(asset);
+    });
+    const skyTexture = asset.resource;
+    app.scene.skybox = EnvLighting.generateSkyboxCubemap(skyTexture);
+    const lighting = EnvLighting.generateLightingSource(skyTexture);
+    app.scene.envAtlas = EnvLighting.generateAtlas(lighting);
+    lighting.destroy();
+    skyTexture.destroy();
+}
 app.scene.ambientLight = new Color(0, 0, 0);
 cameraFrame.rendering.toneMapping = TONEMAP_ACES2;
+// TAA as in meshlet-zorah. SSAO in combine mode (the meshlet material does not sample the AO
+// texture the 'lighting' mode relies on), with the same settings as meshlet-zorah. ?ssao=0 turns it off.
+cameraFrame.taa.enabled = true;
+const ssaoOn = params.get('ssao') !== '0';
+Object.assign(cameraFrame.ssao, {
+    type: ssaoOn ? SSAOTYPE_COMBINE : SSAOTYPE_NONE,
+    radius: 0.6,
+    intensity: 0.6,
+    power: 1.5,
+    // a new sampling pattern each frame, which TAA averages away
+    randomize: true,
+    samples: 16,
+    scale: 1
+});
 cameraFrame.update();
 
 // The sea (?water=0 turns it off) at ?seaLevel=<m>, reflecting the sky's env-atlas. Planar
