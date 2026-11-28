@@ -7,6 +7,7 @@ import { MeshletMaterialTable, bucketOfMeshletFlags, meshletFlagsOfBucket } from
 import { resolveMeshletBudget, rootListItems } from './meshlet-world-budget.js';
 import { meshletBakeStamp } from './streaming/meshlet-bake-stamp.js';
 import { Debug } from '../../core/debug.js';
+import { SPECOCC_AO } from '../constants.js';
 import { PickerId } from '../picker-id.js';
 import { Mat4 } from '../../core/math/mat4.js';
 import { BoundingBox } from '../../core/shape/bounding-box.js';
@@ -31,6 +32,7 @@ import { MeshletTextures, MESHLET_TEX_FAMILIES } from './textures/meshlet-textur
 /**
  * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
  * @import { Material } from '../materials/material.js'
+ * @import { StandardMaterial } from '../materials/standard-material.js'
  * @import { MeshletFetchScheduler } from './streaming/meshlet-fetch-scheduler.js'
  * @import { MeshletPrimitive, MeshletResource } from './meshlet-resource.js'
  * @import { MeshletTranscodeFn } from './textures/meshlet-ktx2.js'
@@ -649,6 +651,15 @@ class MeshletWorld {
 
     /** @type {boolean} - texture-state debug view on the lit materials (MESHLET_COLOR_MODE.TEXTURES). @private */
     _texDebug = false;
+
+    /**
+     * SPECOCC_* applied to the lit materials. Occlusion comes from the camera's SSAO in
+     * {@link SSAOTYPE_LIGHTING}: without it there is no ambient occlusion term to modulate.
+     *
+     * @type {number}
+     * @private
+     */
+    _specularOcclusion = SPECOCC_AO;
 
     /**
      * Largest source size streamed into the fine texture pool (see
@@ -1398,10 +1409,11 @@ class MeshletWorld {
         this._litMaterials = [];
         for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
             const material = createMeshletLitMaterial(b, chunks);
+            material.occludeSpecular = this._specularOcclusion;
             if (this._texDebug) {
                 material.setDefine('MESHLET_TEX_DEBUG', true);
-                material.update();
             }
+            material.update();
             this._bindWorldParams(material);
             this._bindTextureParams(material);
             this._litMaterials.push(material);
@@ -1524,6 +1536,31 @@ class MeshletWorld {
      */
     get litMaterials() {
         return this._litMaterials;
+    }
+
+    /**
+     * Sets the specular occlusion (SPECOCC_*) of the lit materials, which darkens reflections and
+     * specular where the camera's SSAO occludes the ambient light. Call after {@link finalize}, or
+     * before it and the bucket materials pick the mode up as they are created.
+     *
+     * @param {number} mode - One of SPECOCC_NONE, SPECOCC_AO or SPECOCC_GLOSSDEPENDENT.
+     */
+    setSpecularOcclusion(mode) {
+        if (this._specularOcclusion === mode) return;
+        this._specularOcclusion = mode;
+        this._litMaterials?.forEach((m) => {
+            /** @type {StandardMaterial} */ (m).occludeSpecular = mode;
+            m.update();
+        });
+    }
+
+    /**
+     * The specular occlusion (SPECOCC_*) set by {@link setSpecularOcclusion}.
+     *
+     * @type {number}
+     */
+    get specularOcclusion() {
+        return this._specularOcclusion;
     }
 
     /**

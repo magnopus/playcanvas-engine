@@ -38,7 +38,9 @@ import {
     RenderComponentSystem,
     RESOLUTION_AUTO,
     SHADERPASS_WORLDNORMAL,
+    SPECOCC_GLOSSDEPENDENT,
     SSAOTYPE_COMBINE,
+    SSAOTYPE_LIGHTING,
     SSAOTYPE_NONE,
     ScriptComponentSystem,
     StandardMaterial,
@@ -250,8 +252,7 @@ if (params.get('sky') === 'procedural') {
 }
 app.scene.ambientLight = new Color(0, 0, 0);
 cameraFrame.rendering.toneMapping = TONEMAP_ACES2;
-// TAA as in meshlet-zorah. SSAO in combine mode (the meshlet material does not sample the AO
-// texture the 'lighting' mode relies on), with the same settings as meshlet-zorah. ?ssao=0 turns it off.
+// TAA and SSAO in combine mode, with the same settings as meshlet-zorah. ?ssao=0 turns it off.
 cameraFrame.taa.enabled = true;
 const ssaoOn = params.get('ssao') !== '0';
 Object.assign(cameraFrame.ssao, {
@@ -264,6 +265,19 @@ Object.assign(cameraFrame.ssao, {
     samples: 16,
     scale: 1
 });
+// ?specocc=1: specular occlusion from the SSAO's ambient occlusion term, which only the 'lighting'
+// mode generates (it darkens the ambient light before the materials shade it). That replaces the
+// combine pass above. ?specoccRadius=<m> sets the reach of the occlusion (default 3 m, indoors).
+if (params.get('specocc') === '1') {
+    Object.assign(cameraFrame.ssao, {
+        type: SSAOTYPE_LIGHTING,
+        radius: Number(params.get('specoccRadius')) || 3,
+        intensity: 0.8,
+        power: 1.5
+    });
+    const group = app.systems.meshlet.group;
+    if (group) group.specularOcclusion = SPECOCC_GLOSSDEPENDENT;
+}
 cameraFrame.update();
 
 // The sea (?water=0 turns it off) at ?seaLevel=<m>, reflecting the sky's env-atlas. Planar

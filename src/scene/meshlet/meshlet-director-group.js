@@ -362,6 +362,21 @@ class MeshletDirectorGroup {
         return this._settings.cssPixels;
     }
 
+    /**
+     * Specular occlusion (SPECOCC_*) of every world's lit materials: SPECOCC_AO or
+     * SPECOCC_GLOSSDEPENDENT darken reflections and specular where the camera's SSAO occludes the
+     * ambient light, so pair them with {@link SSAOTYPE_LIGHTING}. Defaults to SPECOCC_AO.
+     *
+     * @type {number}
+     */
+    set specularOcclusion(value) {
+        this._set('specularOcclusion', value);
+    }
+
+    get specularOcclusion() {
+        return this._settings.specularOcclusion;
+    }
+
     /** @type {number} */
     set shadowRootMinPixels(value) {
         this._set('shadowRootMinPixels', value);

@@ -3,7 +3,7 @@ import { Frustum } from '../../core/shape/frustum.js';
 import { Mat4 } from '../../core/math/mat4.js';
 import { math } from '../../core/math/math.js';
 import { Vec3 } from '../../core/math/vec3.js';
-import { LAYERID_WORLD } from '../constants.js';
+import { LAYERID_WORLD, SPECOCC_AO } from '../constants.js';
 import { MESHLET_BUCKET_COUNT } from './constants.js';
 import { MeshletBudgetManager } from './meshlet-budget-manager.js';
 import { MeshletRebuildCarry } from './meshlet-retention.js';
@@ -81,7 +81,8 @@ const MESHLET_DIRECTOR_SETTINGS = Object.freeze({
     shadowRootMinPixels: 2,
     shadowMatchCameraLod: false,
     cssPixels: true,
-    fastLoad: true
+    fastLoad: true,
+    specularOcclusion: SPECOCC_AO
 });
 
 /**
@@ -251,6 +252,26 @@ class MeshletDirector {
      * @type {boolean}
      */
     cssPixels = MESHLET_DIRECTOR_SETTINGS.cssPixels;
+
+    /**
+     * Specular occlusion (SPECOCC_*) of the world's lit materials. {@link SPECOCC_AO} darkens
+     * reflections and specular by the ambient occlusion term, which the camera's SSAO supplies in
+     * {@link SSAOTYPE_LIGHTING}; {@link SPECOCC_GLOSSDEPENDENT} shapes that term by glossiness and
+     * view angle. The materials keep the mode across rebuilds.
+     *
+     * @type {number}
+     */
+    set specularOcclusion(value) {
+        this._specularOcclusion = value;
+        this.world?.setSpecularOcclusion(value);
+    }
+
+    get specularOcclusion() {
+        return this._specularOcclusion;
+    }
+
+    /** @private */
+    _specularOcclusion = MESHLET_DIRECTOR_SETTINGS.specularOcclusion;
 
     /**
      * Shadow casters also refine at least as far as the camera's own cut does. The shadow cut is
@@ -624,6 +645,7 @@ class MeshletDirector {
         this._applyBudgetViews();
         this.world.finalize();
         if (colorMode) this.world.setColorMode(colorMode);
+        this.world.setSpecularOcclusion(this.specularOcclusion);
         carry.scaleCapacities(this.world.totalPairs / prevPairs, this.maxCarryScale);
         if (this.world.streamed) {
             this._startStreaming(carriedSlots);
