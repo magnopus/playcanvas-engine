@@ -23,14 +23,8 @@ vec4 encodePickOutput(uint id) {
     vec4 getPickDepth() {
         float linearDepth;
         if (camera_params.w > 0.5) {
-            // orthographic: gl_FragCoord.z is the hardware NDC z, flip for reverse-z
-            #ifdef REVERSE_Z
-                linearDepth = 1.0 - gl_FragCoord.z;
-            #else
-                linearDepth = gl_FragCoord.z;
-            #endif
+            linearDepth = gl_FragCoord.z;
         } else {
-            // perspective: 1/w is view distance, independent of z convention
             float viewDist = 1.0 / gl_FragCoord.w;
             linearDepth = (viewDist - camera_params.z) / (camera_params.y - camera_params.z);
         }

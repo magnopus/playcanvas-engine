@@ -50,10 +50,7 @@ fn initCenter(modelCenter: vec3f, center: ptr<function, SplatCenter>) -> bool {
             let near: f32 = uniform.camera_params.z;
             let far: f32 = uniform.camera_params.y;
             let linearDepth: f32 = neg_z;
-            var depthNdc: f32 = clamp((linearDepth - near) / (far - near), 0.0, 1.0);
-            #ifdef REVERSE_Z
-                depthNdc = 1.0 - depthNdc;
-            #endif
+            let depthNdc: f32 = clamp((linearDepth - near) / (far - near), 0.0, 1.0);
 
             center.proj = vec4f(ndc, depthNdc, 1.0);
             center.projMat00 = uniform.fisheye_projMat00;

@@ -82,11 +82,9 @@ const params = new URLSearchParams(location.search);
 const only = params.get('regions')?.split(',');
 const regions = manifest.regions.filter((r) => r.baked && (!only || only.includes(r.name)));
 
-// reverse-z keeps depth precision across the island's view distance (?reverseZ=0 turns it off)
 const device = await createGraphicsDevice(canvas, {
     deviceTypes: [deviceType],
-    antialias: false,
-    reverseZ: params.get('reverseZ') !== '0'
+    antialias: false
 });
 device.maxPixelRatio = Math.min(window.devicePixelRatio, 2);
 

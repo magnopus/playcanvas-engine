@@ -3,12 +3,7 @@ export default /* wgsl */`
 #ifndef LINEARIZE_DEPTH
 #define LINEARIZE_DEPTH
 
-fn linearizeDepthWithParams(zIn: f32, cameraParams: vec4f) -> f32 {
-    #ifdef REVERSE_Z
-        let z: f32 = 1.0 - zIn;
-    #else
-        let z: f32 = zIn;
-    #endif
+fn linearizeDepthWithParams(z: f32, cameraParams: vec4f) -> f32 {
     if (cameraParams.w == 0.0) {
         return (cameraParams.z * cameraParams.y) / (cameraParams.y + z * (cameraParams.z - cameraParams.y));
     } else {

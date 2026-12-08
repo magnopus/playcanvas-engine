@@ -119,8 +119,7 @@ const HDRI = {
 
 const device = await createGraphicsDevice(canvas, {
     deviceTypes: [deviceType],
-    antialias: false,
-    reverseZ: true
+    antialias: false
 });
 device.maxPixelRatio = Math.min(window.devicePixelRatio, 2);
 

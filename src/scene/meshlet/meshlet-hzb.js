@@ -1,6 +1,6 @@
 import { Mat4 } from '../../core/math/mat4.js';
 import {
-    ADDRESS_CLAMP_TO_EDGE, FILTER_NEAREST, PIXELFORMAT_DEPTH, PIXELFORMAT_DEPTH16, PIXELFORMAT_R16F, PIXELFORMAT_R32F,
+    ADDRESS_CLAMP_TO_EDGE, FILTER_NEAREST, PIXELFORMAT_DEPTH16, PIXELFORMAT_R16F, PIXELFORMAT_R32F,
     SEMANTIC_POSITION, SHADERLANGUAGE_WGSL
 } from '../../platform/graphics/constants.js';
 import { Compute } from '../../platform/graphics/compute.js';
@@ -20,21 +20,17 @@ const _shaderProjection = new Mat4();
 // Mip 0 moves each source value a few quanta of its format farther before decoding, so the
 // pyramid is never nearer than the surface the stored value was rounded from. A too-near pyramid
 // culls visible geometry, and a cluster culled in phase 2 is not drawn next frame either.
-const REVERSE_FLOAT_STEP = 2 ** -21; // relative, reverse-z float depth
 const RECIPROCAL_STEP_R32F = 2 ** -21; // relative, CameraFrame scene depth
 const RECIPROCAL_STEP_R16F = 2 ** -9; // relative, its fallback when R32F is not blendable
 
 /**
- * The absolute step for a depth texture format. A reverse-z float buffer needs none, its relative
- * step covers it.
+ * The absolute step for a depth texture format.
  *
  * @param {number} format - The depth texture's format.
- * @param {boolean} reverseZ - Whether the device renders reverse-z.
  * @returns {number} The step.
  */
-const depthStep = (format, reverseZ) => {
+const depthStep = (format) => {
     if (format === PIXELFORMAT_DEPTH16) return 2 ** -14;
-    if (format === PIXELFORMAT_DEPTH && reverseZ) return 0;
     return 2 ** -22; // depth32float near 1, depth24plus
 };
 
@@ -58,8 +54,7 @@ const footprintWGSL = (texture, combine) => /* wgsl */ `
         }`;
 
 // mip 0 from a depth texture: the farthest of the 2x2 texels under each HZB texel, decoded to
-// linear view depth by inverting the projection (see setProjection). Reducing the raw value and
-// decoding once keeps the precision reverse-z stores near the far plane.
+// linear view depth by inverting the projection (see setProjection).
 const mip0DepthWGSL = /* wgsl */ `
     var uDepthMap : texture_depth_2d;
     uniform uDepthDecode : vec4f;
@@ -71,22 +66,9 @@ const mip0DepthWGSL = /* wgsl */ `
         let dst = vec2i(input.position.xy);
         let srcSize = vec2i(textureDimensions(uDepthMap));
         let src = dst * 2;
-        #ifdef REVERSE_Z
-            var farthest = 1.0;
-        #else
-            var farthest = 0.0;
-        #endif
-        ${footprintWGSL('uDepthMap', `
-                #ifdef REVERSE_Z
-                    farthest = min(farthest, texel);
-                #else
-                    farthest = max(farthest, texel);
-                #endif`)}
-        #ifdef REVERSE_Z
-            let d = max(farthest - farthest * ${REVERSE_FLOAT_STEP} - uniform.uDepthStep, 0.0);
-        #else
-            let d = min(farthest + uniform.uDepthStep, 1.0);
-        #endif
+        var farthest = 0.0;
+        ${footprintWGSL('uDepthMap', 'farthest = max(farthest, texel);')}
+        let d = min(farthest + uniform.uDepthStep, 1.0);
         let decode = uniform.uDepthDecode;
         output.color = vec4f((decode.x - d * decode.y) / (decode.z - d * decode.w), 0.0, 0.0, 1.0);
         return output;
@@ -186,7 +168,7 @@ class MeshletHzbMip0Pass extends RenderPassShaderQuad {
             this.reciprocalScaleId.setValue(1 - step);
         } else {
             this.depthDecodeId.setValue(hzb.depthDecode);
-            this.depthStepId.setValue(depthStep(texture.format, this.device.isReverseZ));
+            this.depthStepId.setValue(depthStep(texture.format));
         }
         super.execute();
         hzb.valid = true;
@@ -344,12 +326,11 @@ class MeshletHzb {
      * @param {Mat4} projectionMatrix - The camera's projection matrix.
      */
     setProjection(projectionMatrix) {
-        // invert the matrix the shaders render with, float32 rounding included: for reverse z
-        // that rounding is a large part of its depth term. d = (m22 * z + m32) / (m23 * z + m33)
-        // for view-space z, solved for -z.
+        // invert the matrix the shaders render with, float32 rounding included.
+        // d = (m22 * z + m32) / (m23 * z + m33) for view-space z, solved for -z.
         const device = this.device;
         const m = Camera.applyShaderProjectionTransform(projectionMatrix, _shaderProjection, false,
-            device.isWebGPU, device.isReverseZ).data;
+            device.isWebGPU).data;
         const decode = this.depthDecode;
         decode[0] = m[14];
         decode[1] = m[15];

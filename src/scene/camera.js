@@ -62,14 +62,6 @@ class Camera {
     ]);
 
     /** @private */
-    static _webGpuDepthRangeMatrixReverseZ = new Mat4().set([
-        1, 0, 0, 0,
-        0, 1, 0, 0,
-        0, 0, -0.5, 0,
-        0, 0, 0.5, 1
-    ]);
-
-    /** @private */
     static _applyShaderProjectionScratch = new Mat4();
 
     /**
@@ -79,14 +71,10 @@ class Camera {
      * @param {Mat4} projection - Source projection ({@link Camera#projectionMatrix}).
      * @param {Mat4} out - Receives the transformed matrix.
      * @param {boolean} flipY - When true, apply render-target Y flip first.
-     * @param {boolean} applyWebGpuDepthRange - When true, map clip Z from -1..1 to 0..1
-     * (or 1..0 when reverseZ is also true).
-     * @param {boolean} [reverseZ] - When true alongside applyWebGpuDepthRange, map clip Z
-     * from -1..1 to 1..0 instead of 0..1.
+     * @param {boolean} applyWebGpuDepthRange - When true, map clip Z from -1..1 to 0..1.
      * @returns {Mat4} out
      */
-    static applyShaderProjectionTransform(projection, out, flipY, applyWebGpuDepthRange, reverseZ = false) {
-        const depthMat = reverseZ ? Camera._webGpuDepthRangeMatrixReverseZ : Camera._webGpuDepthRangeMatrix;
+    static applyShaderProjectionTransform(projection, out, flipY, applyWebGpuDepthRange) {
         if (!flipY && !applyWebGpuDepthRange) {
             out.copy(projection);
             return out;
@@ -94,14 +82,14 @@ class Camera {
         if (flipY && applyWebGpuDepthRange) {
             const scratch = Camera._applyShaderProjectionScratch;
             scratch.mul2(Camera._flipYProjectionMatrix, projection);
-            out.mul2(depthMat, scratch);
+            out.mul2(Camera._webGpuDepthRangeMatrix, scratch);
             return out;
         }
         if (flipY) {
             out.mul2(Camera._flipYProjectionMatrix, projection);
             return out;
         }
-        out.mul2(depthMat, projection);
+        out.mul2(Camera._webGpuDepthRangeMatrix, projection);
         return out;
     }
 
@@ -304,6 +292,12 @@ class Camera {
         this._viewProjInverse = new Mat4();     // inverse view projection matrix from the current frame
         this._viewProjCurrent = null;           // view projection matrix from the current frame
         this._viewProjPrevious = new Mat4();    // view projection matrix from the previous frame
+        this._reprojection = new Mat4();        // clip space of the current frame to the previous frame
+
+        // float64 storage for the inverse composed into _reprojection. Mat4 math only indexes its
+        // data, so the inverse is not rounded to float32 - see Camera#_storeShaderMatrices
+        this._viewProjInverse64 = new Mat4();
+        this._viewProjInverse64.data = /** @type {Float32Array} */ (/** @type {unknown} */ (new Float64Array(16)));
         this._jitters = [0, 0, 0, 0];            // jitter values for TAA, 0-1 - current frame, 2-3 - previous frame
 
         this.frustum = new Frustum();
@@ -427,6 +421,13 @@ class Camera {
             this._viewProjCurrent ??= new Mat4();
             this._viewProjCurrent.copy(viewProjMat);
             this._viewProjInverse.invert(viewProjMat);
+
+            // Composed in float64 from the float32 matrices the frames render with. Through a
+            // float32 inverse and world space, the clip depth near 1 of distant surfaces moves the
+            // reprojection by up to a few pixels from frame to frame even with a still camera,
+            // as the jitter changes the matrices.
+            this._viewProjInverse64.invert(viewProjMat);
+            this._reprojection.mul2(this._viewProjPrevious, this._viewProjInverse64);
 
             this._jitters[2] = this._jitters[0];
             this._jitters[3] = this._jitters[1];

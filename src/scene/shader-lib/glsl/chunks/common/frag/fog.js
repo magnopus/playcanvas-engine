@@ -17,11 +17,7 @@ float dBlendModeFogFactor = 1.0;
     float getFogFactor(float depth) {
 #else
     float getFogFactor() {
-        #ifdef REVERSE_Z
-            float depth = (1.0 - gl_FragCoord.z) / gl_FragCoord.w;
-        #else
-            float depth = gl_FragCoord.z / gl_FragCoord.w;
-        #endif
+        float depth = gl_FragCoord.z / gl_FragCoord.w;
 #endif
 
     float fogFactor = 0.0;

@@ -84,7 +84,6 @@ const groups = manifest.groups.filter(
 const device = await createGraphicsDevice(canvas, {
     deviceTypes: [deviceType],
     antialias: false,
-    reverseZ: params.get('reverseZ') !== '0',
     // a 16 bit float canvas on displays that support HDR, silently LDR elsewhere; ?hdr=0 forces LDR
     displayFormat: params.get('hdr') === '0' ? undefined : DISPLAYFORMAT_HDR
 });

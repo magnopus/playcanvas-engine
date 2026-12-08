@@ -170,14 +170,9 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
         #if LIGHT_TYPE == DIRECTIONAL
         // A simplified caster lies within its LOD error of the surface the camera draws, as often
         // in front as behind, and shadows it in blotches; pushed away from the light by that error
-        // it can only sit behind. The orthographic clip-depth gradient is the light axis (negated
-        // under reverse-z).
+        // it can only sit behind. The orthographic clip-depth gradient is the light axis.
         let meshletDepthAxis = vec3f(uniform.matrix_viewProjection[0][2], uniform.matrix_viewProjection[1][2], uniform.matrix_viewProjection[2][2]);
-        #ifdef REVERSE_Z
-            let meshletAwayFromLight = -normalize(meshletDepthAxis);
-        #else
-            let meshletAwayFromLight = normalize(meshletDepthAxis);
-        #endif
+        let meshletAwayFromLight = normalize(meshletDepthAxis);
         let meshletLodError = meshletData[meshletIndex].clusterError * objectData[meshletInstance].maxScale;
         dMeshletModelMatrix[3] = dMeshletModelMatrix[3] + vec4f(meshletAwayFromLight * meshletLodError, 0.0);
         #endif

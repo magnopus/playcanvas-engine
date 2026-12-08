@@ -290,8 +290,8 @@ class WebgpuTexture {
 
             if (sampleType === SAMPLETYPE_DEPTH || sampleType === SAMPLETYPE_INT || sampleType === SAMPLETYPE_UINT) {
 
-                // depth compare sampling — flips for reverse-z (shadow texels are smaller for further fragments)
-                desc.compare = device.isReverseZ ? 'greater' : 'less';
+                // depth compare sampling
+                desc.compare = 'less';
                 desc.magFilter = 'linear';
                 desc.minFilter = 'linear';
                 label = 'Compare';

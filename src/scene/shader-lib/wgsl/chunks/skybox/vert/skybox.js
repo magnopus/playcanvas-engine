@@ -73,11 +73,7 @@ export default /* wgsl */`
         // still push pixels beyond far Z. See:
         // https://community.khronos.org/t/skybox-problem/61857
 
-        #ifdef REVERSE_Z
-            output.position.z = 0.0;
-        #else
-            output.position.z = output.position.w - 1.0e-7;
-        #endif
+        output.position.z = output.position.w - 1.0e-7;
 
         return output;
     }

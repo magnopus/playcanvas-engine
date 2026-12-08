@@ -81,7 +81,7 @@ describe('MeshletHzb', function () {
     describe('#setProjection', function () {
         // the float32 depth stored for view depth v
         const storedDepth = (projection, device, v) => {
-            const m = Camera.applyShaderProjectionTransform(projection, new Mat4(), false, device.isWebGPU, device.isReverseZ).data;
+            const m = Camera.applyShaderProjectionTransform(projection, new Mat4(), false, device.isWebGPU).data;
             const z = -v;
             return Math.fround((m[10] * z + m[14]) / (m[11] * z + m[15]));
         };
@@ -92,24 +92,21 @@ describe('MeshletHzb', function () {
             return (x - d * y) / (z - d * w);
         };
 
-        // the precision float32 depth allows: relative for reverse-z perspective, worse with
-        // distance for forward z, and fixed world units for orthographic
+        // the precision float32 depth allows: worse with distance for perspective, and fixed
+        // world units for orthographic
         const near = 0.1;
         const far = 10000;
         const cases = [
-            { name: 'forward perspective', reverseZ: false, ortho: false, depths: [0.5, 3, 40, 200], tolerance: v => 1e-4 * v },
-            { name: 'reverse perspective', reverseZ: true, ortho: false, depths: [0.5, 3, 40, 200, 4000, 9900], tolerance: v => 1e-5 * v },
-            { name: 'forward orthographic', reverseZ: false, ortho: true, depths: [0.5, 3, 40, 200, 4000, 9900], tolerance: () => (far - near) * 2 ** -22 },
-            { name: 'reverse orthographic', reverseZ: true, ortho: true, depths: [0.5, 3, 40, 200, 4000, 9900], tolerance: () => (far - near) * 2 ** -22 }
+            { name: 'perspective', ortho: false, depths: [0.5, 3, 40, 200], tolerance: v => 1e-4 * v },
+            { name: 'orthographic', ortho: true, depths: [0.5, 3, 40, 200, 4000, 9900], tolerance: () => (far - near) * 2 ** -22 }
         ];
 
-        for (const { name, reverseZ, ortho, depths, tolerance } of cases) {
+        for (const { name, ortho, depths, tolerance } of cases) {
             it(`decodes ${name} depth into view depth`, function () {
                 jsdomSetup();
                 const device = new NullGraphicsDevice(document.createElement('canvas'));
                 device.supportsCompute = true;
                 device.isWebGPU = true;
-                device.isReverseZ = reverseZ;
                 const hzb = new MeshletHzb(device);
                 try {
                     const projection = new Mat4();
