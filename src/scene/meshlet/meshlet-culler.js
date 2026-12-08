@@ -141,6 +141,9 @@ class MeshletCuller {
     /** @type {boolean} - the previous region holds a real previous frame. */
     _hasPrevious = false;
 
+    /** @type {number} - the {@link MeshletWorld#pagePoolVersion} bound to the index writes. */
+    _pagePoolVersion = -1;
+
     dagPixelThreshold = 1;
 
     /** @type {number} - memory-pressure multiplier from the budget manager. */
@@ -433,13 +436,13 @@ class MeshletCuller {
             indexWrite.setParameter('pageSizeWords', world.pageSizeBytes / 4);
             indexWrite.setParameter('objectData', world.objectDataBuffer);
             indexWrite.setParameter('meshletData', world.meshletDataBuffer);
-            indexWrite.setParameter('pagePool', world.pagePool);
             indexWrite.setParameter('residency', world.residencyBuffer);
             indexWrite.setParameter('counters', view.countersBuffer);
             indexWrite.setParameter('records', view.recordsBuffer);
             indexWrite.setParameter('drawIndices', view.indexBuffer);
         }
 
+        this._bindPagePool();
         this.resetPhase2.setParameter('counters', view.countersBuffer);
 
         this._buildChains();
@@ -562,6 +565,19 @@ class MeshletCuller {
     }
 
     /**
+     * Binds the world's page pool to the index writes; again whenever the pool grows (it is then
+     * a new buffer, see {@link MeshletWorld#growPagePool}).
+     *
+     * @private
+     */
+    _bindPagePool() {
+        const world = this.world;
+        this.indexWrite.setParameter('pagePool', world.pagePool);
+        this.indexWritePhase2.setParameter('pagePool', world.pagePool);
+        this._pagePoolVersion = world.pagePoolVersion;
+    }
+
+    /**
      * Sets up frame parameters and dispatches the phase-1 (or single-phase) chain. Encoded ahead
      * of the frame graph, so it executes before any of the frame's render passes.
      *
@@ -573,6 +589,7 @@ class MeshletCuller {
      */
     beginFrame(frustumPlanes, cameraPos, projScale, viewProj, hzb) {
         const { device, world, view } = this;
+        if (this._pagePoolVersion !== world.pagePoolVersion) this._bindPagePool();
         // a pyramid recreated since its last build holds no depth yet, and would hide everything
         const twoPhase = this.twoPhase && !!hzb?.texture && hzb.valid;
 

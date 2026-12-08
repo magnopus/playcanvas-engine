@@ -327,7 +327,7 @@ describe('MeshletDirector', function () {
         expect(reports[0].suggestedBudgetBytes).to.equal(director.world.poolBytes + 10 * 4);
         expect(reports[0].indexDemandRatio).to.equal(100 / view.indexTotal());
         expect(Object.keys(reports[0])).to.have.members(['budgetBytes', 'suggestedBudgetBytes', 'indexDemandRatio', 'indexCeiling',
-            'pagesMissing', 'poolPages', 'totalPages', 'rootInstancesDeferred', 'rootInstancesUnready', 'rootShortfallPages']);
+            'pagesMissing', 'poolPages', 'poolPageLimit', 'totalPages', 'rootInstancesDeferred', 'rootInstancesUnready', 'rootShortfallPages']);
         view.lastRoots.rejectedInstances = 0;
         director.update(comp);
         view.lastRoots.rejectedInstances = 3;

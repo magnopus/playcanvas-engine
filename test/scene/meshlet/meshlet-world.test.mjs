@@ -319,12 +319,22 @@ describe('MeshletWorld', function () {
             return { world, carried, copies };
         };
 
-        it('copies a carried pool the scene outgrew into the larger new pool, keeping residency', function () {
+        it('keeps a carried pool the scene outgrew and grows it on demand, keeping residency', function () {
             const { world, carried, copies } = setup(1);
-            expect(world.poolSlots).to.equal(2);
+            expect(world.poolSlots, 'the carried pool as it is').to.equal(1);
+            expect(world.poolSlotLimit).to.equal(2);
+            expect(world.pagePool).to.equal(carried);
+            expect(copies).to.deep.equal([]);
+            expect(Array.from(world.residency), 'page 0 keeps its slot').to.deep.equal([0, PAGE_NOT_RESIDENT]);
+            const lit = world._litMaterials[0];
+            expect(world.growPagePool(2)).to.equal(2);
             expect(copies, 'one copy of the old pool bytes').to.deep.equal([PAGE_BYTES]);
             expect(carried.destroyed).to.equal(true);
-            expect(Array.from(world.residency), 'page 0 keeps its slot').to.deep.equal([0, PAGE_NOT_RESIDENT]);
+            expect(world.pagePool.byteSize).to.equal(2 * PAGE_BYTES);
+            expect(world.pagePoolVersion).to.equal(1);
+            expect(lit.getParameter('pagePool').data, 'the bucket materials rebind it').to.equal(world.pagePool);
+            expect(world.growPagePool(3), 'never past the limit').to.equal(2);
+            expect(copies).to.have.lengthOf(1);
             world.destroy();
         });
 

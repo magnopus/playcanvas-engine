@@ -86,6 +86,44 @@ describe('MeshletResidency', function () {
         residency.destroy();
     });
 
+    it('grows the pool toward its limit before evicting', function () {
+        const world = makeWorld(2, 10);
+        world.poolSlotLimit = 5;
+        world.growPagePool = (min) => {
+            world.poolSlots = Math.min(world.poolSlotLimit, Math.max(min, world.poolSlots * 2));
+            return world.poolSlots;
+        };
+        const residency = new MeshletResidency(device, world);
+        expect(residency._slotsAvailable, 'free plus growable').to.equal(5);
+        for (let page = 0; page < 3; page++) residency._installPage(page, words(page), false);
+        expect(residency.slotPage).to.have.lengthOf(4);
+        expect(residency.evictedPages).to.equal(0);
+        expect(world.residency[2]).to.equal(2);
+        for (let page = 3; page < 6; page++) residency._installPage(page, words(page), false);
+        expect(residency.slotPage, 'capped at the limit').to.have.lengthOf(5);
+        expect(residency.evictedPages, 'evicts once the limit is reached').to.equal(1);
+        expect(residency.residentPages).to.equal(5);
+        residency.destroy();
+    });
+
+    it('grows to twice its resident pages once the load settles, not past the limit', function () {
+        const world = makeWorld(4, 20);
+        world.poolSlotLimit = 12;
+        world.growPagePool = (min) => {
+            world.poolSlots = Math.min(world.poolSlotLimit, Math.max(min, world.poolSlots));
+            return world.poolSlots;
+        };
+        const residency = new MeshletResidency(device, world);
+        for (let page = 0; page < 4; page++) residency._installPage(page, words(page), false);
+        residency._growForHeadroom();
+        expect(residency.slotPage).to.have.lengthOf(8);
+        expect(residency.freeSlots).to.have.lengthOf(4);
+        for (let page = 4; page < 8; page++) residency._installPage(page, words(page), false);
+        residency._installPage(8, words(8), false);
+        expect(residency.slotPage, 'a grow also keeps the headroom, capped at the limit').to.have.lengthOf(12);
+        residency.destroy();
+    });
+
     it('fetches every root page at root priority and pins it for good', async function () {
         const world = makeWorld(4, 6);
         world.rootPages = [0, 2];

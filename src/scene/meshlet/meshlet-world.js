@@ -6,6 +6,7 @@ import { primitiveRootPages, primitiveStats } from './meshlet-resource.js';
 import { MeshletMaterialTable, bucketOfMeshletFlags, meshletFlagsOfBucket } from './meshlet-material-table.js';
 import { resolveMeshletBudget, rootListItems } from './meshlet-world-budget.js';
 import { meshletBakeStamp } from './streaming/meshlet-bake-stamp.js';
+import { DEMAND_SLOT_RESERVE } from './streaming/meshlet-residency.js';
 import { Debug } from '../../core/debug.js';
 import { SPECOCC_AO } from '../constants.js';
 import { PickerId } from '../picker-id.js';
@@ -71,6 +72,12 @@ const WORLD_BOUNDS_REFIT_MS = 1000;
 const FLAG_WRITE_LIMIT = 256;
 
 const BYTES_PER_MB = 1024 * 1024;
+
+// A streamed page pool starts at this many slots (or what its roots need) and grows by at least
+// this many, and by POOL_GROW_FACTOR of its size, each time demand fills it: a pool that fills
+// to its limit is copied a handful of times, not once per page.
+const POOL_GROW_MIN_SLOTS = 2048;
+const POOL_GROW_FACTOR = 1.5;
 
 const _tmpMat = new Mat4();
 
@@ -206,6 +213,16 @@ class MeshletWorld {
 
     /** @type {number} - pages {@link pagePool} holds. */
     poolSlots = 0;
+
+    /**
+     * @type {number} - pages the pool may grow to: the budget's share for pages, or every page
+     * when unbudgeted. A streamed pool starts small and grows toward it as demand fills it (see
+     * {@link growPagePool}), so memory follows the working set rather than the budget.
+     */
+    poolSlotLimit = 0;
+
+    /** @type {number} - bumped each time {@link pagePool} is replaced, so holders rebind it. */
+    pagePoolVersion = 0;
 
     /** @type {Uint32Array} - page -> pool slot (PAGE_NOT_RESIDENT when not resident). */
     residency = new Uint32Array(0);
@@ -931,15 +948,15 @@ class MeshletWorld {
 
     /**
      * Creates the page pool and the residency map. A resident world holds every page, slot =
-     * rebased page index; a streamed one is sized to the budget and starts with nothing
-     * resident (the residency pins the roots and streams the rest on demand).
+     * rebased page index; a streamed one starts with nothing resident (the residency pins the
+     * roots and streams the rest on demand) and with a pool just large enough for its roots and a
+     * demand reserve. That pool grows toward {@link poolSlotLimit} - the budget's share for pages -
+     * as demand fills it ({@link growPagePool}), so a view that needs a fraction of the scene's
+     * pages does not hold memory for all of them.
      *
      * A pool carried from the previous world keeps its resident pages valid, because the carried
-     * resources keep their page-space prefix. It is kept whole while large enough - the resolved
-     * pool drifts down a little between builds once the budget caps it, and shrinking to match
-     * would restart streaming cold for a few slots - unless it is more than twice what the scene
-     * wants. One the scene outgrew is copied into the larger pool, so its pages stay resident at
-     * their slots. Otherwise its slots would not fit, and streaming starts cold.
+     * resources keep their page-space prefix. It is kept whole, and grows from there, unless it
+     * is more than twice what the new limit allows: shrinking it would restart streaming cold.
      *
      * @private
      */
@@ -947,39 +964,34 @@ class MeshletWorld {
         const device = this.device;
         const totalPages = this.totalPages;
         const pageSize = this.pageSizeBytes;
-        let poolSlots = totalPages;
-        if (this.streamed) {
-            poolSlots = this.pagePoolBytes > 0 ? Math.max(Math.floor(this.pagePoolBytes / pageSize), 1) : totalPages;
-            poolSlots = Math.min(poolSlots, totalPages);
+        let limit = totalPages;
+        if (this.streamed && this.pagePoolBytes > 0) {
+            limit = Math.min(Math.max(Math.floor(this.pagePoolBytes / pageSize), 1), totalPages);
         }
         const maxSlots = this.maxPoolSlots();
-        if (poolSlots > maxSlots) {
-            Debug.warnOnce(`MeshletWorld: page pool of ${poolSlots} pages (${(poolSlots * pageSize / BYTES_PER_MB).toFixed(0)} MB) exceeds the device buffer limit; clamped to ${maxSlots} pages.`);
-            poolSlots = maxSlots;
+        if (limit > maxSlots) {
+            Debug.warnOnce(`MeshletWorld: page pool of ${limit} pages (${(limit * pageSize / BYTES_PER_MB).toFixed(0)} MB) exceeds the device buffer limit; clamped to ${maxSlots} pages.`);
+            limit = maxSlots;
         }
+        let poolSlots = this.streamed ?
+            Math.min(limit, Math.max(POOL_GROW_MIN_SLOTS, (this.rootPages?.length ?? 0) + DEMAND_SLOT_RESERVE)) :
+            limit;
 
         const adopted = this.adoptPagePool;
         this.adoptPagePool = null;
-        const poolByteSize = poolSlots * pageSize;
-        if (adopted && adopted.byteSize >= poolByteSize && adopted.byteSize <= poolByteSize * 2) {
+        const adoptedSlots = adopted ? adopted.byteSize / pageSize : 0;
+        if (adopted && adoptedSlots <= limit * 2) {
             this.pagePool = adopted;
-            poolSlots = adopted.byteSize / pageSize;
-        } else if (adopted && adopted.byteSize < poolByteSize) {
-            this.pagePool = new StorageBuffer(device, poolByteSize, BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);
-            // submitted at once rather than on the frame's encoder (StorageBuffer#copy): page
-            // installs are queue writes, and must land after the copy, not be overwritten by it
-            const wgpu = device.wgpu;
-            const encoder = wgpu.createCommandEncoder();
-            encoder.copyBufferToBuffer(adopted.impl.buffer, 0, this.pagePool.impl.buffer, 0, adopted.byteSize);
-            wgpu.queue.submit([encoder.finish()]);
-            adopted.destroy();
+            poolSlots = adoptedSlots;
+            limit = Math.max(limit, adoptedSlots);
         } else {
             adopted?.destroy();
             this.adoptResidency = null;
             this.adoptedPages = 0;
-            this.pagePool = new StorageBuffer(device, poolByteSize, BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);
+            this.pagePool = new StorageBuffer(device, poolSlots * pageSize, BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);
         }
         this.poolSlots = poolSlots;
+        this.poolSlotLimit = limit;
 
         this.residency = new Uint32Array(totalPages);
         if (this.streamed) {
@@ -1433,6 +1445,43 @@ class MeshletWorld {
             textures.setMaterialSlotMap(rowTex, rowTilingBias);
             textures.setLightmapSlotMap(new Int32Array(build.lightmapSlots));
         }
+    }
+
+    /**
+     * Grows the streamed page pool toward {@link poolSlotLimit}: a larger buffer replaces it with
+     * the resident pages copied across at their slots, and the world's bucket materials rebind
+     * it. Other holders (each view's index write) rebind when {@link pagePoolVersion} changes.
+     * Call outside encoding - the residency does, while installing arrived pages at the top of the
+     * frame.
+     *
+     * @param {number} minSlots - Slots wanted at least.
+     * @returns {number} The pool's slot count afterwards (unchanged at the limit).
+     */
+    growPagePool(minSlots) {
+        const current = this.poolSlots;
+        const limit = this.poolSlotLimit;
+        let slots = Math.min(limit, Math.max(minSlots, current + POOL_GROW_MIN_SLOTS, Math.ceil(current * POOL_GROW_FACTOR)));
+        // the step after this one would reach the limit: take it now, one copy instead of two
+        // (a last step of a few hundred slots still copies the whole pool)
+        if (Math.ceil(slots * POOL_GROW_FACTOR) >= limit) slots = limit;
+        if (slots <= current) return current;
+        const device = this.device;
+        const old = this.pagePool;
+        const pool = new StorageBuffer(device, slots * this.pageSizeBytes, BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);
+        // submitted at once rather than on the frame's encoder (StorageBuffer#copy): page
+        // installs are queue writes, so those already made to the old buffer land before the
+        // copy and those to the new one after it
+        const wgpu = device.wgpu;
+        const encoder = wgpu.createCommandEncoder();
+        encoder.copyBufferToBuffer(old.impl.buffer, 0, pool.impl.buffer, 0, old.byteSize);
+        wgpu.queue.submit([encoder.finish()]);
+        old.destroy();
+        this.pagePool = pool;
+        this.poolSlots = slots;
+        this.pagePoolVersion++;
+        for (const material of this._litMaterials ?? []) material.setParameter('pagePool', pool);
+        for (const material of this._debugMaterials ?? []) material.setParameter('pagePool', pool);
+        return slots;
     }
 
     /**

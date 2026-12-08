@@ -38,7 +38,9 @@ import { MeshletResidency } from './streaming/meshlet-residency.js';
  * @property {number} indexDemandRatio - Index demand over the view's share.
  * @property {number} indexCeiling - The world's index ceiling.
  * @property {number} pagesMissing - Pages the cut wanted that were not resident.
- * @property {number} poolPages - Pages the page pool holds.
+ * @property {number} poolPages - Pages the page pool holds now. A streamed pool grows on demand
+ * toward poolPageLimit.
+ * @property {number} poolPageLimit - Pages the page pool may grow to.
  * @property {number} totalPages - Pages of the world.
  * @property {number} rootInstancesDeferred - Visible instances deferred for capacity (0 when
  * reporting a sustained overrun).
@@ -905,6 +907,7 @@ class MeshletDirector {
             indexCeiling: world.indexCeiling,
             pagesMissing: residency?.lastMissingWanted ?? 0,
             poolPages: world.poolSlots,
+            poolPageLimit: world.poolSlotLimit,
             totalPages: world.totalPages,
             rootInstancesDeferred: roots?.rejectedInstances ?? 0,
             rootInstancesUnready: roots?.unready ?? 0,

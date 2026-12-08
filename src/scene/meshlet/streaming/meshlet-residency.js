@@ -29,6 +29,12 @@ const EVICT_SLOT_RANGE = 1 << 24;
 /** Consecutive settled request readbacks that make a view count as converged. */
 const SETTLED_READBACKS = 2;
 
+// A growing page pool is sized to at least this many times its resident pages: when it grows,
+// and once when the load first settles, so the pages a view's later moves stream in mostly fit
+// without growing again. Each grow allocates and copies the whole pool (a visible stall at GB
+// sizes), and doing it while loading, not while the camera moves, is the point.
+const POOL_HEADROOM = 2;
+
 /** Wait before retrying a failing stream, in milliseconds, doubled per consecutive failure. */
 const RETRY_BASE_MS = 1000;
 
@@ -199,6 +205,9 @@ class MeshletResidency {
     /** @type {number} - consecutive request readbacks with nothing missing or in flight. @private */
     _settledReadbacks = 0;
 
+    /** @type {boolean} - the pool's load-time headroom grow has run (see _growForHeadroom). */
+    _headroomChecked = false;
+
     frame = 0;
 
     _readbackBusy = false;
@@ -307,17 +316,19 @@ class MeshletResidency {
         this.readbackPool = new WebgpuReadbackPool(device);
 
         const slots = world.poolSlots;
+        // the pool starts small and grows toward this as demand fills it (see _grow)
+        const limit = Math.max(world.poolSlotLimit || slots, slots);
         // Root pages are pinned for good, up to what the pool can hold beside a demand reserve.
         // The world's budget sizes the pool for every root plus the reserve; a pool too small for
         // both (a budget below the fixed costs) still keeps half its slots for demand.
         const rootPages = world.rootPages ?? [];
-        const reserve = Math.min(DEMAND_SLOT_RESERVE, Math.max(world.totalPages - rootPages.length, 0), Math.floor(slots / 2));
-        const pinnable = Math.min(rootPages.length, Math.max(slots - reserve, 0));
+        const reserve = Math.min(DEMAND_SLOT_RESERVE, Math.max(world.totalPages - rootPages.length, 0), Math.floor(limit / 2));
+        const pinnable = Math.min(rootPages.length, Math.max(limit - reserve, 0));
         this._isRoot = new Uint8Array(world.totalPages);
         for (let i = 0; i < pinnable; i++) this._isRoot[rootPages[i]] = 1;
         this.rootShortfallPages = rootPages.length - pinnable;
         if (this.rootShortfallPages) {
-            Debug.warnOnce(`MeshletResidency: the page pool (${slots} slots) cannot pin all ${rootPages.length} root pages; ${this.rootShortfallPages} stream on demand instead.`);
+            Debug.warnOnce(`MeshletResidency: the page pool (${limit} slots) cannot pin all ${rootPages.length} root pages; ${this.rootShortfallPages} stream on demand instead.`);
         }
         this._compareRequests = (a, b) => this._isRoot[b] - this._isRoot[a];
 
@@ -471,8 +482,8 @@ class MeshletResidency {
         for (const page of world.rootPages ?? []) {
             if (this._isRoot[page] && world.residency[page] === PAGE_NOT_RESIDENT) rootsMissing++;
         }
-        const reserve = Math.min(DEMAND_SLOT_RESERVE, Math.floor(this.slotPage.length / 4));
-        const capacity = Math.max(this.freeSlots.length - rootsMissing - reserve, 0);
+        const reserve = Math.min(DEMAND_SLOT_RESERVE, Math.floor(this._slotLimit / 4));
+        const capacity = Math.max(this._slotsAvailable - rootsMissing - reserve, 0);
         let requested = 0;
         for (const page of floor) {
             if (this._isRoot[page]) continue;
@@ -564,8 +575,68 @@ class MeshletResidency {
         queue.subarray(0, n).sort();
     }
 
+    /**
+     * Slots the pool may grow to (see {@link MeshletWorld#poolSlotLimit}).
+     *
+     * @type {number}
+     * @private
+     */
+    get _slotLimit() {
+        return Math.max(this.world.poolSlotLimit ?? 0, this.slotPage.length);
+    }
+
+    /**
+     * Slots a page can take without evicting: free ones plus those the pool can still grow by.
+     *
+     * @type {number}
+     * @private
+     */
+    get _slotsAvailable() {
+        return this.freeSlots.length + this._slotLimit - this.slotPage.length;
+    }
+
+    /**
+     * Grows the world's page pool and the slot tables with it, the new slots free. Growing
+     * before evicting keeps the old behaviour of a pool allocated at its limit (pages stay
+     * resident until the limit is reached) while memory follows the working set.
+     *
+     * @param {number} [minSlots] - Slots wanted at least (default one more than now). The pool
+     * grows to at least {@link POOL_HEADROOM} times the resident pages as well.
+     * @returns {boolean} Whether the pool grew.
+     * @private
+     */
+    _grow(minSlots = this.slotPage.length + 1) {
+        const old = this.slotPage.length;
+        const slots = this.world.growPagePool(Math.max(minSlots, Math.ceil(this.residentPages * POOL_HEADROOM)));
+        if (slots <= old) return false;
+        const slotPage = new Uint32Array(slots).fill(PAGE_NOT_RESIDENT);
+        slotPage.set(this.slotPage);
+        this.slotPage = slotPage;
+        const slotLastUsed = new Uint32Array(slots);
+        slotLastUsed.set(this.slotLastUsed);
+        this.slotLastUsed = slotLastUsed;
+        const slotPinned = new Uint8Array(slots);
+        slotPinned.set(this.slotPinned);
+        this.slotPinned = slotPinned;
+        for (let s = slots - 1; s >= old; s--) this.freeSlots.push(s);
+        return true;
+    }
+
+    /**
+     * Once the load first settles (roots in, the view's demand met), grows the pool to its
+     * headroom at once: the stall of a large grow lands at the end of the load rather than on
+     * the first camera move that streams in more pages.
+     *
+     * @private
+     */
+    _growForHeadroom() {
+        this._headroomChecked = true;
+        const want = Math.min(Math.ceil(this.residentPages * POOL_HEADROOM), this._slotLimit);
+        if (want > this.slotPage.length) this._grow(want);
+    }
+
     _allocSlot(protectedSet) {
-        if (this.freeSlots.length) {
+        if (this.freeSlots.length || (this.slotPage.length < this._slotLimit && this._grow())) {
             return this.freeSlots.pop();
         }
         // Evict the least recently wanted non-pinned, non-protected slot. A queue built once is
@@ -833,6 +904,7 @@ class MeshletResidency {
         const world = this.world;
 
         this._drainArrived();
+        if (!this._headroomChecked && this.rootsLoaded && this.demandSettled) this._growForHeadroom();
         this._flushResidency();
 
         if (!this.rootsResident) {
@@ -958,7 +1030,7 @@ class MeshletResidency {
             const page = this.slotPage[s];
             if (page !== PAGE_NOT_RESIDENT && !this.slotPinned[s] && !wanted.has(page)) evictable++;
         }
-        const budget = Math.max(this.freeSlots.length + evictable - this.inFlight.size, 0);
+        const budget = Math.max(this._slotsAvailable + evictable - this.inFlight.size, 0);
         // converged: nothing in flight, and nothing missing - or nothing that could fit (a pool
         // too small for the cut settles at the coarser fallback and must not wait forever)
         const settled = afterRoots && this.inFlight.size === 0 && (missing.length === 0 || budget === 0);
