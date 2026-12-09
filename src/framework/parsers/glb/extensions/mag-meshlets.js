@@ -170,9 +170,10 @@ const createMeshlets = (device, gltf, bufferViews) => {
         return null;
     }
 
-    // v3 differs only in its pages, which flag themselves PAGE_FLAG_COMPACT and decode per page
-    if (manifestDef.version !== 2 && manifestDef.version !== 3) {
-        Debug.error(`glTF ${streamExtensionName} version ${manifestDef.version} is not supported, expected 2 or 3. Re-bake the asset with current gltf-tools.`);
+    // v3 and v4 differ only in their pages, which flag themselves (PAGE_FLAG_COMPACT,
+    // PAGE_FLAG_RECORDS) and decode per page
+    if (manifestDef.version !== 2 && manifestDef.version !== 3 && manifestDef.version !== 4) {
+        Debug.error(`glTF ${streamExtensionName} version ${manifestDef.version} is not supported, expected 2, 3 or 4. Re-bake the asset with current gltf-tools.`);
         return null;
     }
 

@@ -1,7 +1,7 @@
 import { expect } from 'chai';
 
 import { createCutFixture } from './meshlet-cut-fixture.mjs';
-import { MESHLET_BUCKET_OPAQUE, MESHLET_DATA as M, MESHLET_DATA_U32S } from '../../../src/scene/meshlet/constants.js';
+import { CUT_ROW_HEADER_U32S, MESHLET_BUCKET_OPAQUE, MESHLET_DATA as M, MESHLET_DATA_U32S } from '../../../src/scene/meshlet/constants.js';
 import { MeshletCutData } from '../../../src/scene/meshlet/meshlet-cut-data.js';
 import {
     U32Builder, buildCutTable, deserializeCutTables, fingerprintRecords, relocateCutTable, serializeCutTables
@@ -54,11 +54,11 @@ describe('meshlet cut tables', function () {
             const root = relocateCutTable(local, out, 1000, 500, MESHLET_BUCKET_OPAQUE);
             const words = out.view();
             expect(words[root], 'root header first meshlet').to.equal(1000);
-            expect(words[root + 2], 'root page list offset').to.equal(root + 8);
+            expect(words[root + 2], 'root page list offset').to.equal(root + CUT_ROW_HEADER_U32S);
             expect(words[root + 5], 'root bucket').to.equal(MESHLET_BUCKET_OPAQUE);
             expect(words[1], 'first group representative').to.equal(1000 + 4);
             expect(words[1 + 3], 'its page count').to.equal(local.words[3]);
-            expect(words[root + 8]).to.be.at.least(500);
+            expect(words[root + CUT_ROW_HEADER_U32S]).to.be.at.least(500);
         });
     });
 
@@ -78,7 +78,6 @@ describe('meshlet cut tables', function () {
             const kept = new MeshletCutData(makeDevice(), source, instances);
             try {
                 expect(Array.from(kept.groups.impl.words)).to.deep.equal(Array.from(plain.groups.impl.words));
-                expect(Array.from(kept.selectionTopology.impl.words)).to.deep.equal(Array.from(plain.selectionTopology.impl.words));
                 expect(kept.floorPages).to.deep.equal(plain.floorPages);
                 expect(kept.stageLevels).to.deep.equal(plain.stageLevels);
             } finally {

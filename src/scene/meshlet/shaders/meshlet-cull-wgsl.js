@@ -4,8 +4,8 @@
  * `var<storage>` resources).
  *
  * The world's buffers are read through the typed views in meshlet-page-wgsl.js
- * (`objectData[instance].flags`, `meshletData[meshlet].page`, ...); their layouts are the
- * OBJECT_DATA / MESHLET_DATA enums in constants.js. The remaining raw buffers:
+ * (`objectData[instance].flags`, `meshletSphere(mref)`, ...); their layouts are the
+ * OBJECT_DATA / MESHLET_GPU enums in constants.js. The remaining raw buffers:
  * - counters: MESHLET_COUNTER.* — records, then per-bucket cursors, committed
  *   ends and unclamped demand (the demand block survives the phase-2 reset; the CPU grows the
  *   index buffer from it). Bucket order is opaque, opaque-two-sided, masked (MESHLET_BUCKET_*).
@@ -25,14 +25,14 @@ import {
     CULL_FLAG_NO_TEXEL_RATE, CULL_PARAMS, CUT_BUDGET, INDIRECT_DRAW_U32S, MESHLET_BUCKET_OPAQUE,
     MESHLET_CELL_CULL_WORKGROUP, MESHLET_COUNTER, MESHLET_CULL_SLICE, MESHLET_INDEX_WRITE_WORKGROUP,
     MESHLET_INDEX_WRITE_RECORDS, MESHLET_VISIBLE_CELLS_BASE, OBJECT_FLAG_HAS_TANGENTS, OBJECT_FLAG_HAS_COLORS,
-    PAGE_REQUEST, TEXEL_RATE_PER_MIP
+    TEXEL_RATE_PER_MIP
 } from '../constants.js';
 import {
     meshletBucketWGSL, meshletCullParamsWGSL, meshletCullVolumeWGSL, meshletDispatchArgsWGSL, meshletDispatchGroupWGSL,
     meshletHzbVisibleWGSL, meshletStridedMainWGSL
 } from './meshlet-cull-common-wgsl.js';
 import {
-    meshletDataWGSL, meshletObjectDataWGSL, meshletPageLayoutWGSL, meshletRecordsWGSL, meshletStructsWGSL
+    meshletObjectDataWGSL, meshletPageLayoutWGSL, meshletRecordPoolWGSL, meshletRecordsWGSL, meshletStructsWGSL
 } from './meshlet-page-wgsl.js';
 
 /**
@@ -116,7 +116,8 @@ export const meshletCullWGSL = /* wgsl */ `
 
     // at most eight storage buffers, the WebGPU guaranteed per-stage minimum (the shader tests check it)
     ${meshletObjectDataWGSL}
-    ${meshletDataWGSL}
+    ${meshletRecordPoolWGSL}
+    // (instance, meshlet ref) per meshlet of the cut
     var<storage, read> selectedMeshlets : array<vec2u>;
     ${meshletRecordsWGSL('read_write')}
 
@@ -150,9 +151,8 @@ export const meshletCullWGSL = /* wgsl */ `
         if (selectedIndex >= min(atomicLoad(&counters[${MESHLET_COUNTER.SELECTED}u]), uniform.recordCapacity)) { return; }
         let selected = selectedMeshlets[selectedIndex];
         let instance = selected.x;
-        let localIndex = selected.y;
+        let mref = selected.y;
         let primitive = meshletPrimitiveData(instance);
-        let meshlet = primitive.firstMeshlet + localIndex;
 
         let worldMatrix = meshletInstanceMatrix(instance);
         let maxScale = objectData[instance].maxScale;
@@ -162,20 +162,21 @@ export const meshletCullWGSL = /* wgsl */ `
         let cullFlags = u32(uniform.cullParams[${CULL_PARAMS.STREAMING}u].z);
 
         // frustum: world-space meshlet bounding sphere
-        let localSphere = meshletData[meshlet].sphere;
+        let localSphere = meshletSphere(mref);
         let radius = localSphere.w * maxScale;
         let center = (worldMatrix * vec4f(localSphere.xyz, 1.0)).xyz;
         if (!meshletInCullVolume(center, radius)) {
             return;
         }
 
-        let bucket = meshletBucket(meshletData[meshlet].flags);
+        // the primitive's material sets the bucket (see OBJECT_BUCKET_SHIFT)
+        let bucket = meshletBucket(objectData[instance].flags);
 
         // cone backface culling - only sound when the bucket actually culls back faces, and
         // only for instances whose transform keeps angles (rotation, uniform scale, mirroring):
         // non-uniform scale or shear bends the normals, so the baked cone no longer bounds them
         if (bucket == ${MESHLET_BUCKET_OPAQUE}u) {
-            let coneCutoff = meshletData[meshlet].coneCutoff;
+            let coneCutoff = meshletConeCutoff(mref);
             let m0 = worldMatrix[0].xyz;
             let m1 = worldMatrix[1].xyz;
             let m2 = worldMatrix[2].xyz;
@@ -186,8 +187,8 @@ export const meshletCullWGSL = /* wgsl */ `
             let conformal = lMax <= min(l0, min(l1, l2)) * 1.002 &&
                             abs(dot(m0, m1)) + abs(dot(m1, m2)) + abs(dot(m2, m0)) <= lMax * 1e-3;
             if (coneCutoff < 1.0 && conformal) {
-                let apex = (worldMatrix * vec4f(meshletData[meshlet].coneApex, 1.0)).xyz;
-                let axis = normalize((worldMatrix * vec4f(meshletConeAxis(meshlet), 0.0)).xyz);
+                let apex = (worldMatrix * vec4f(meshletConeApex(mref), 1.0)).xyz;
+                let axis = normalize((worldMatrix * vec4f(meshletConeAxis(mref), 0.0)).xyz);
                 // under ortho every ray is parallel, and apex - camPos would be a catastrophic
                 // ~1e6 subtraction anyway - use the view direction directly
                 let view = select(apex - camPos, uniform.cullParams[${CULL_PARAMS.VIEW_DIR}u].xyz, orthoScale > 0.0);
@@ -206,7 +207,7 @@ export const meshletCullWGSL = /* wgsl */ `
         // a pair that leaves the frustum or the LOD cut keeps its bit untouched, so it draws in
         // phase 1 the moment it comes back (no HZB round trip) at the cost of one possibly
         // occluded draw until phase 2 clears it again.
-        let pairBit = objectData[instance].firstPairBit + localIndex;
+        let pairBit = objectData[instance].firstPairBit + meshletLocalIndex(mref);
         let pairMask = 1u << (pairBit & 31u);
         if (uniform.phase == 1u) {
             if ((atomicLoad(&visBits[pairBit >> 5u]) & pairMask) == 0u) {
@@ -228,7 +229,7 @@ export const meshletCullWGSL = /* wgsl */ `
         // texture-mip feedback: the texel rate (see TEXEL_RATE_PER_MIP) this drawn cluster's
         // material needs, atomicMax'd per material after the page marks. Off for orthographic
         // (shadow) views, whose light-space rate would poison the camera's texture streaming.
-        let uvExtentWord = select(meshletData[meshlet].uvExtent, 0u, (cullFlags & ${CULL_FLAG_NO_TEXEL_RATE}u) != 0u);
+        let uvExtentWord = select(meshletUvExtent(mref), 0u, (cullFlags & ${CULL_FLAG_NO_TEXEL_RATE}u) != 0u);
         if (uvExtentWord != 0u) {
             let uvExtent = unpack2x16float(uvExtentWord);
             let uvSpan = max(max(uvExtent.x, uvExtent.y), 1e-4);
@@ -245,11 +246,9 @@ export const meshletCullWGSL = /* wgsl */ `
             if (atomicLoad(&requests[mark]) < texelRate) { atomicMax(&requests[mark], texelRate); }
         }
 
-        // keeps the drawn page off the eviction list
-        let page = meshletData[meshlet].page;
-        if (atomicLoad(&requests[page]) < ${PAGE_REQUEST.USED}u) { atomicMax(&requests[page], ${PAGE_REQUEST.USED}u); }
-
-        let triangleCount = meshletData[meshlet].triangleCount;
+        // the drawn page needs no mark of its own: the cut or the root admission that selected
+        // the meshlet this frame marked its page used
+        let triangleCount = meshletTriangleCount(mref);
         if (triangleCount == 0u) {
             return;
         }
@@ -264,13 +263,13 @@ export const meshletCullWGSL = /* wgsl */ `
         }
         let cursor = atomicAdd(&counters[${MESHLET_COUNTER.CURSOR_BASE}u + bucket], indexNeed);
         if (cursor + indexNeed > capacity) {
-            records[recordIndex] = MeshletRecord(instance, meshlet, 0xffffffffu, bucket);
+            records[recordIndex] = MeshletRecord(instance, mref, 0xffffffffu, bucket);
             return;
         }
         atomicMax(&counters[${MESHLET_COUNTER.COMMITTED_BASE}u + bucket], cursor + indexNeed);
         let baseIndexOffset = meshletBucketBase(bucket) + cursor;
 
-        records[recordIndex] = MeshletRecord(instance, meshlet, baseIndexOffset, bucket);
+        records[recordIndex] = MeshletRecord(instance, mref, baseIndexOffset, bucket);
     }
 `;
 
@@ -332,12 +331,11 @@ export const indexWriteWGSL = /* wgsl */ `
     uniform recordCapacity : u32;
     uniform pageSizeWords : u32;
 
-    ${meshletDataWGSL}
+    ${meshletRecordPoolWGSL}
     ${meshletObjectDataWGSL}
     ${meshletRecordsWGSL('read')}
 
     var<storage, read> pagePool : array<u32>;
-    var<storage, read> residency : array<u32>;
     var<storage, read_write> counters : array<atomic<u32>>;
     var<storage, read_write> drawIndices : array<u32>;
 
@@ -361,7 +359,7 @@ export const indexWriteWGSL = /* wgsl */ `
         }
 
         let instance = records[recordIndex].instance;
-        let meshlet = records[recordIndex].meshlet;
+        let mref = records[recordIndex].mref;
         let baseIndexOffset = records[recordIndex].baseIndexOffset;
         if (baseIndexOffset == 0xffffffffu) {
             if (lane == 0u) {
@@ -369,9 +367,8 @@ export const indexWriteWGSL = /* wgsl */ `
             }
             return;
         }
-        let triangleOffset = meshletData[meshlet].triangleOffset;
-        let cornerCount = meshletData[meshlet].triangleCount * 3u;
-        let page = meshletData[meshlet].page;
+        let triangleOffset = meshletTriangleOffset(mref);
+        let cornerCount = meshletTriangleCount(mref) * 3u;
 
         // per-instance page attribute layout (resources may differ)
         let uvFloatsPerVertex = meshletPrimitiveData(instance).uvFloatsPerVertex;
@@ -379,7 +376,7 @@ export const indexWriteWGSL = /* wgsl */ `
         let hasColors = (objectData[instance].flags & ${OBJECT_FLAG_HAS_COLORS}u) != 0u;
 
         // the u8 triangle corner stream ends the page (shared layout in meshlet-page-wgsl.js)
-        let pageBase = residency[page] * uniform.pageSizeWords;
+        let pageBase = meshletRefSlot(mref) * uniform.pageSizeWords;
         let pageLayout = meshletPageLayout(pageBase, hasTangents, uvFloatsPerVertex, hasColors);
         let triangleStreamByte = pageLayout.triangleByteBase + triangleOffset;
         let worldMatrix = meshletInstanceMatrix(instance);

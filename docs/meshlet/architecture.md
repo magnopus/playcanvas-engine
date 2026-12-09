@@ -15,12 +15,12 @@ Assets are produced by the bake in Magnopus's private `gltf-tools` repository. T
 
 A baked container is a GLB plus sidecar files:
 
-- `MAG_meshlets_gpu` (per primitive): one accessor of resident `meshletData` records, 32 u32 per meshlet. This is the exact GPU layout, so upload is a memcpy. The primitive's inline geometry is a placeholder, and the regular glTF mesh path skips it (`handlesPrimitive`). The root block may carry a baked material table (32 u32 per glTF material).
+- `MAG_meshlets_gpu` (per primitive): one accessor of `meshletData` records, 32 u32 per meshlet (`MESHLET_DATA`). The CPU reads them to build the cut tables; the GPU never holds them whole (see Tables below). The primitive's inline geometry is a placeholder, and the regular glTF mesh path skips it (`handlesPrimitive`). The root block may carry a baked material table (32 u32 per glTF material).
 - `MAG_meshlets_stream` (root): the stream manifest. It holds a binary page table (8 u32 per page), shard blob URIs, root page list, attribute layout, position grid, a fixed page size and an optional `bakeId`.
 - `MAG_texture_streaming` (root and node): texture arrays packed into KTX2 containers with per-(layer, mip) byte ranges, plus per-node lightmap references.
 - `EXT_mesh_gpu_instancing` scatters become one meshlet instance per scatter entry, all sharing one set of pages.
 
-Version checks are strict. The manifest and the primitive extension must both be version 2, and the page size must equal `PAGE_SIZE_BYTES` (64 KiB), because every resource in a world shares one pool of page-sized slots. Mismatches log a "re-bake" error and the resource is dropped. Each streamed page begins with a 48-byte header (`PAGE_MAGIC` 'MPGS', `PAGE_FORMAT_VERSION`).
+Version checks are strict. The manifest must be version 2, 3 (compact pages) or 4 (compact pages carrying their meshlet records, `PAGE_FLAG_RECORDS`), and the primitive extension version 2. Pages flag their own layout, so assets of different versions share a world. The page size must equal `PAGE_SIZE_BYTES` (64 KiB), because every resource in a world shares one pool of page-sized slots. Mismatches log a "re-bake" error and the resource is dropped. Each streamed page begins with a 48-byte header (`PAGE_MAGIC` 'MPGS', `PAGE_FORMAT_VERSION`).
 
 The bake stamp (`meshletBakeStamp`) is a short id per resource: the manifest's `bakeId` when present, otherwise a hash of the page table, shard list and texture layout. It is not a format version. It versions the persistent cache keys of the sidecars (`<url>#v=<stamp>`). Sidecar URLs are usually unversioned (`<name>_meshlets/pages_0.dat`), so without the stamp a rebake written over the same files would be served stale cached pages, which the new page table would read as garbage.
 
@@ -40,7 +40,7 @@ MeshletComponentSystem  -- debounced rebuild, transform/flag sync, playable even
 MeshletDirectorGroup  (one per app; shares fetch scheduler, cull shaders, per-camera HZB + draw passes)
   v  one per world
 MeshletDirector  -- per-frame orchestration, budgets, views, shadows, rebuild/retention
-  |-- MeshletWorld        GPU tables: page pool, residency map, meshletData, objectData,
+  |-- MeshletWorld        GPU tables: page pool (+ record pool), residency map, objectData,
   |                       material table, MeshletCells, MeshletCutData, MeshletTextures
   |-- MeshletResidency    request readback -> MeshletPageFetcher -> MeshletFetchScheduler -> ByteCache
   |-- MeshletBudgetManager  LOD pressure from page churn and index starvation
@@ -85,7 +85,7 @@ A rebuild groups components by (resource, baseUrl). Components that share an ass
 `MeshletWorld` holds the GPU state of one set of resources. Building it is one-shot: add resources, then `finalize()`. Its responsibilities:
 
 - **Page pool and residency.** The page pool is one storage buffer of 64 KiB slots. The residency map is page to slot (`PAGE_NOT_RESIDENT`). The requests buffer holds per-page marks (`PAGE_REQUEST`) followed by per-material texel-rate marks.
-- **Tables.** `meshletData` holds every resource's records, rebased into one world-global meshlet and page space. `objectData` holds one 16-word row per instance, followed by one row per primitive. An instance row carries only what differs between copies (matrix, primitive row, flags, max scale, first pair bit). The material table (`MeshletMaterialTable`) holds one 32-word record per material: baked, or synthesized from `baseColorFactor` when the bake has none.
+- **Tables.** Nothing per meshlet stays resident on the GPU. The cut tables carry the group data the traversal reads; the emitted meshlet is a ref, `slot << MESHLET_REF_SLOT_SHIFT | page slot`, valid for the frame that emitted it. The cull, index write and vertex stage read the meshlet's 14-word GPU record (`MESHLET_GPU`) through that ref from `recordBuffer`: the page pool itself when every page carries its records (v4 pages, `pageRecords`), else a record pool with one block per pool slot that `writePageRecords` fills from CPU-packed records as pages install (and that grows with the page pool). `objectData` holds one 16-word row per instance, followed by one row per primitive. An instance row carries only what differs between copies (matrix, primitive row, flags, max scale, first pair bit). The material table (`MeshletMaterialTable`) holds one 32-word record per material: baked, or synthesized from `baseColorFactor` when the bake has none.
 - **Spatial cells (`MeshletCells`).** Instances are sorted by radius class and then Morton code, and grouped into cells of `MESHLET_CELL_SIZE` (64). Every per-instance and per-task pass runs one workgroup per visible cell, so a view, each shadow cascade included, pays for what is near it rather than for the whole world.
 - **Cut tables (`MeshletCutData`).** These rebuild replacement groups from the baker's level-major cluster order. They lay out per-group task rows (representative, parents, pages, owned tasks, children) for the queued cut traversal, along with `rootPages` (pinned) and `floorPages` (the "playable floor", see below).
 - **Draw buckets and materials.** There are three buckets: opaque, opaque two-sided and masked. They differ only in cull mode and whether the alpha-test discard is compiled in. Keeping the discard out of the opaque buckets preserves early-Z. Each bucket has one `createMeshletLitMaterial` (a `StandardMaterial` whose vertex stage pulls from the page pool and whose frontend reads the material record, via `buildMeshletLitChunks`) and an optional debug material.

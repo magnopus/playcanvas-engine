@@ -1,7 +1,9 @@
 import { expect } from 'chai';
 
 import { createCutFixture } from './meshlet-cut-fixture.mjs';
-import { MESHLET_BUCKET_OPAQUE, MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_FLAG_SLOPPY, MESHLET_NO_PARENT } from '../../../src/scene/meshlet/constants.js';
+import {
+    MESHLET_BUCKET_OPAQUE, MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_FLAG_SLOPPY, MESHLET_NO_PARENT, MESHLET_REF_SLOT_SHIFT
+} from '../../../src/scene/meshlet/constants.js';
 import { buildMeshletGroups, collectFloorPages, MeshletCutData } from '../../../src/scene/meshlet/meshlet-cut-data.js';
 
 describe('meshlet replacement groups', function () {
@@ -31,14 +33,10 @@ describe('meshlet replacement groups', function () {
             expect(words[roots + 3], 'unique root page count').to.equal(1);
             expect(words[roots + 4], 'root index cost').to.equal(6);
             expect(words[roots + 5], 'draw bucket of the root flags').to.equal(MESHLET_BUCKET_OPAQUE);
-            expect(cut.selectionTopology.byteSize).to.equal(10 * 8);
-            const topology = cut.selectionTopology.impl.words;
-            expect(Array.from(topology)).to.deep.equal([
-                4, MESHLET_NO_PARENT, 4, MESHLET_NO_PARENT,
-                6, MESHLET_NO_PARENT, 6, MESHLET_NO_PARENT,
-                8, 4, 8, 4, 8, 6, 9, 6,
-                MESHLET_NO_PARENT, 8, MESHLET_NO_PARENT, 9
-            ]);
+            // one chunk of both roots, each with its birth group (its own) and page ref
+            const rootOwned = words[roots + 2] + words[roots + 3];
+            const chunks = rootOwned + 1 + words[rootOwned];
+            expect(Array.from(words.subarray(chunks, chunks + 6))).to.deep.equal([1, 2, 8, 0, 9, 0]);
         } finally {
             cut.destroy();
         }
@@ -60,12 +58,17 @@ describe('meshlet replacement groups', function () {
         const cut = new MeshletCutData(device, meshlets, instances);
         try {
             // Word 0 is the instance's root offset; group 4 starts at word 1 and replaces
-            // coarse members 4 (under root 8) and 5 (under root 9) with 0 and 1.
-            const words = Array.from(cut.groups.impl.words.slice(1, 17));
+            // coarse members 4 (under root 8) and 5 (under root 9) with 0 and 1. The header
+            // carries the group's shared bounds, error and level after its costs. Its children
+            // follow its (empty) owned task list: each born in no group, alone on its page.
+            const one = new Uint32Array(new Float32Array([1]).buffer)[0];
+            const words = Array.from(cut.groups.impl.words.slice(1, 29));
             expect(words).to.deep.equal([
-                4, 2, 15, 2, 12, 6, 2, 2,
+                4, 2, 21, 2, 12, 6, 2, 2, 0, 0, 0, one, one, 1,
                 8, 3, 1, 9, 3, 1,
-                0, 1
+                0, 1,
+                0,
+                2, MESHLET_NO_PARENT, 0 << MESHLET_REF_SLOT_SHIFT, MESHLET_NO_PARENT, 1 << MESHLET_REF_SLOT_SHIFT
             ]);
         } finally {
             cut.destroy();

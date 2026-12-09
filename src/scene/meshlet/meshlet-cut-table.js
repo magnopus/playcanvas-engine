@@ -1,6 +1,23 @@
 import {
-    MESHLET_CUT_ROOT_CHUNK, MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_NO_PARENT, MESHLET_FLAG_SLOPPY
+    CUT_CHILD_U32S, CUT_ROW_HEADER_U32S, MESHLET_CUT_ROOT_CHUNK, MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_NO_PARENT, MESHLET_FLAG_SLOPPY,
+    MESHLET_PAGE_SLOT_SHIFT, MESHLET_REF_PAGE_MESHLETS
 } from './constants.js';
+
+const H = CUT_ROW_HEADER_U32S;
+const C = CUT_CHILD_U32S;
+
+/**
+ * A meshlet's page ref (see CUT_CHILD_U32S): its page scaled past the page-local index, which
+ * the resource stores in the high bits of uvChannelMask (see assignPageSlots).
+ *
+ * @param {Uint32Array} source - The primitive's meshlet records.
+ * @param {number} m - The meshlet.
+ * @returns {number} The page ref, its page as the records hold it.
+ */
+const pageRef = (source, m) => {
+    const row = m * MESHLET_DATA_U32S;
+    return (source[row + M.PAGE] * MESHLET_REF_PAGE_MESHLETS + (source[row + M.UV_CHANNEL_MASK] >>> MESHLET_PAGE_SLOT_SHIFT)) >>> 0;
+};
 
 // fields every member of a coarse group shares with its representative
 const GROUP_FIELDS = [M.CLUSTER_ERROR, M.GROUP_SPHERE, M.GROUP_SPHERE + 1, M.GROUP_SPHERE + 2, M.GROUP_SPHERE + 3];
@@ -161,8 +178,8 @@ class U32Builder {
  * @typedef {object} CutTable
  * @property {number} count - Meshlets in the primitive.
  * @property {Uint32Array} words - The group rows then the root header, with row and task
- * offsets relative to the start of this array, pages primitive-local and meshlet indices
- * primitive-local.
+ * offsets relative to the start of this array, pages (and the pages of page refs)
+ * primitive-local and meshlet indices primitive-local.
  * @property {number} rootOffset - Where the root header starts in {@link words}.
  * @property {Uint32Array} levels - The distinct group LOD levels.
  * @property {Uint32Array} floor - Pairs of (primitive-local page, coarsest level of a floor
@@ -241,9 +258,11 @@ function buildCutTable(source) {
         }
         const pages = new Set();
         for (const child of group.children) pages.add(source[child * MESHLET_DATA_U32S + M.PAGE]);
+        // a triangle-less cluster (a cull-to-empty cap) never draws, so the emit never sees it
+        const drawn = group.children.filter(child => source[child * MESHLET_DATA_U32S + M.TRIANGLE_COUNT] !== 0);
         /** @type {{ offset: number }[]} */
         const owned = [];
-        return { group, coarse, parents, pages, offset: 0, owned };
+        return { group, coarse, parents, pages, drawn, offset: 0, owned };
     });
     // Ownership for the queued cut traversal: a task is enqueued by exactly one of the
     // groups it depends on - its first parent - when that one refines, and checks the
@@ -261,24 +280,29 @@ function buildCutTable(source) {
     let cursor = 0;
     for (const row of rows) {
         row.offset = cursor;
-        cursor += 8 + row.parents.size * 3 + row.pages.size + 1 + row.owned.length + 1 + row.group.children.length;
+        cursor += H + row.parents.size * 3 + row.pages.size + 1 + row.owned.length + 1 + row.drawn.length * C;
     }
     const rootOwned = rootOwnedRows.map(row => row.offset);
     for (const row of rows) {
-        const { group, coarse, parents, pages, offset } = row;
+        const { group, coarse, parents, pages, drawn, offset } = row;
         const owned = row.owned.map(child => child.offset);
         const fineCost = costs(group.children), coarseCost = costs(coarse);
-        // Header: representative, dependency count, page-list offset/count,
-        // fine/coarse index and record costs. Lists contain unique parent
+        // Header (CUT_ROW): representative, dependency count, page-list offset/count,
+        // fine/coarse index and record costs, then the bounds, error and level every coarse
+        // member shares, so the cut reads no meshlet record. Lists contain unique parent
         // representatives and pages, avoiding serial scans over every meshlet.
         // Each parent also carries the coarse cost it contributed: an off-frustum
         // parent refines without charging its children, so a replacement must not
         // subtract those uncharged members from its own charge. After the pages:
         // the count, then the task offsets, of the tasks this group owns. Last, the count
-        // and primitive-local indices of its children, which the emit pass draws when
-        // the group refines and their own group does not.
-        words.push(group.start, parents.size, offset + 8 + parents.size * 3, pages.size,
+        // of its children with triangles, then per child its birth group and page ref
+        // (CUT_CHILD_U32S): the emit pass draws a child when this group refines and the
+        // child's own group does not.
+        const rep = group.start * MESHLET_DATA_U32S;
+        words.push(group.start, parents.size, offset + H + parents.size * 3, pages.size,
             fineCost[0], coarseCost[0], fineCost[1], coarseCost[1]);
+        words.push(source[rep + M.GROUP_SPHERE], source[rep + M.GROUP_SPHERE + 1], source[rep + M.GROUP_SPHERE + 2],
+            source[rep + M.GROUP_SPHERE + 3], source[rep + M.CLUSTER_ERROR], group.level);
         for (const [parent, members] of parents) {
             const [indices, records] = costs(members);
             words.push(parent, indices, records);
@@ -286,9 +310,12 @@ function buildCutTable(source) {
         for (const page of pages) words.push1(page);
         words.push1(owned.length);
         for (const task of owned) words.push1(task);
-        words.push1(group.children.length);
-        for (const child of group.children) words.push1(child);
-        if (words.length !== offset + 8 + parents.size * 3 + pages.size + 1 + owned.length + 1 + group.children.length) {
+        words.push1(drawn.length);
+        for (const child of drawn) {
+            words.push1(birth[child]);
+            words.push1(pageRef(source, child));
+        }
+        if (words.length !== offset + H + parents.size * 3 + pages.size + 1 + owned.length + 1 + drawn.length * C) {
             throw new Error('MeshletCutData: task row layout mismatch.');
         }
     }
@@ -299,18 +326,23 @@ function buildCutTable(source) {
     // root header: word 5 carries the draw bucket (there is no coarser cost to hold),
     // so the root admission needs no meshlet record; it is a placeholder here, stamped by
     // relocateCutTable. After the pages: the tasks that depend on the roots alone, which the
-    // admission enqueues. Last, the roots in lists of MESHLET_CUT_ROOT_CHUNK (the chunk
-    // count, then each list's count and primitive-local indices), which the admission queues
-    // for the emit pass.
-    words.push(0, 0, rootOffset + 8, rootPages.size, rootCost[0], 0, rootCost[1], 0);
+    // admission enqueues. Last, the roots with triangles in lists of MESHLET_CUT_ROOT_CHUNK
+    // (the chunk count, then each list's count and its roots as child entries), which the
+    // admission queues for the emit pass.
+    words.push(0, 0, rootOffset + H, rootPages.size, rootCost[0], 0, rootCost[1], 0);
+    words.push(0, 0, 0, 0, 0, 0);
     for (const page of rootPages) words.push1(page);
     words.push1(rootOwned.length);
     for (const task of rootOwned) words.push1(task);
-    words.push1(Math.ceil(roots.length / MESHLET_CUT_ROOT_CHUNK));
-    for (let r = 0; r < roots.length; r += MESHLET_CUT_ROOT_CHUNK) {
-        const chunk = roots.slice(r, r + MESHLET_CUT_ROOT_CHUNK);
+    const drawnRoots = roots.filter(root => source[root * MESHLET_DATA_U32S + M.TRIANGLE_COUNT] !== 0);
+    words.push1(Math.ceil(drawnRoots.length / MESHLET_CUT_ROOT_CHUNK));
+    for (let r = 0; r < drawnRoots.length; r += MESHLET_CUT_ROOT_CHUNK) {
+        const chunk = drawnRoots.slice(r, r + MESHLET_CUT_ROOT_CHUNK);
         words.push1(chunk.length);
-        for (const root of chunk) words.push1(root);
+        for (const root of chunk) {
+            words.push1(birth[root]);
+            words.push1(pageRef(source, root));
+        }
     }
 
     const floor = new Uint32Array(floorPages.size * 2);
@@ -332,7 +364,8 @@ function buildCutTable(source) {
 
 /**
  * Appends a table's words to a world's cut words, turning its relative offsets into absolute
- * ones and its primitive-local pages and meshlet indices into the world's.
+ * ones and its primitive-local pages and meshlet indices into the world's. Page refs hold the
+ * page above the page-local index, so the world's pages must stay below 2^22.
  *
  * @param {CutTable} table - The table.
  * @param {U32Builder} out - The world's cut words.
@@ -349,6 +382,7 @@ function relocateCutTable(table, out, first, pageBase, bucket) {
     out.data.set(table.words, base);
     out.length += length;
     const w = out.data;
+    const refBase = pageBase * MESHLET_REF_PAGE_MESHLETS;
 
     // the group rows, back to back
     for (let o = base; o < base + table.rootOffset;) {
@@ -356,13 +390,15 @@ function relocateCutTable(table, out, first, pageBase, bucket) {
         const pageCount = w[o + 3];
         w[o] += first;
         w[o + 2] += base;
-        const pagesAt = o + 8 + parents * 3;
+        const pagesAt = o + H + parents * 3;
         for (let i = 0; i < pageCount; i++) w[pagesAt + i] += pageBase;
         const ownedAt = pagesAt + pageCount;
         const ownedCount = w[ownedAt];
         for (let i = 1; i <= ownedCount; i++) w[ownedAt + i] += base;
         const childAt = ownedAt + 1 + ownedCount;
-        o = childAt + 1 + w[childAt];
+        const childCount = w[childAt];
+        for (let i = 0; i < childCount; i++) w[childAt + 2 + i * C] += refBase;
+        o = childAt + 1 + childCount * C;
     }
 
     const root = base + table.rootOffset;
@@ -370,15 +406,21 @@ function relocateCutTable(table, out, first, pageBase, bucket) {
     w[root + 2] += base;
     w[root + 5] = bucket;
     const pageCount = w[root + 3];
-    for (let i = 0; i < pageCount; i++) w[root + 8 + i] += pageBase;
-    const ownedAt = root + 8 + pageCount;
+    for (let i = 0; i < pageCount; i++) w[root + H + i] += pageBase;
+    const ownedAt = root + H + pageCount;
     const ownedCount = w[ownedAt];
     for (let i = 1; i <= ownedCount; i++) w[ownedAt + i] += base;
+    const chunksAt = ownedAt + 1 + ownedCount;
+    for (let c = 0, at = chunksAt + 1; c < w[chunksAt]; c++) {
+        const count = w[at];
+        for (let i = 0; i < count; i++) w[at + 2 + i * C] += refBase;
+        at += 1 + count * C;
+    }
     return root;
 }
 
 const TABLE_HEADER_WORDS = 6;
-const TABLES_MAGIC = 0x31545543; // 'CUT1'
+const TABLES_MAGIC = 0x33545543; // 'CUT3': group fields in the row header, children as (birth, page ref)
 
 /**
  * Packs a resource's cut tables, one slot per primitive (null where none was built), into one

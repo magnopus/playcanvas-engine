@@ -10,8 +10,8 @@ import { MESHLET_BUCKET_MASKED, MESHLET_BUCKET_OPAQUE } from './constants.js';
  * clustered lights, received shadows, IBL/ambient, fog - plus the engine's env-atlas binding
  * and shader-variant plumbing.
  *
- * The caller binds the world's storage buffers (meshletData, objectData, records, pagePool,
- * residency, materialTable, texResidency when textured), pageSizeWords, and the family tail
+ * The caller binds the world's storage buffers (meshletRecordPool, objectData, records, pagePool,
+ * materialTable, texResidency when textured), pageSizeWords, recordSlotWords, recordBaseWords, and the family tail
  * textures as material parameters.
  *
  * One material per draw bucket - they differ only in the two pieces of pipeline state that

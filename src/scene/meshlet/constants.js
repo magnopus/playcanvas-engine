@@ -7,8 +7,9 @@
  */
 
 /**
- * Words per meshlet in the resident meshletData records (the exact GPU-resident layout, upload
- * is a memcpy). Mixed u32/f32; f32 fields are IEEE-754 bit patterns in the u32 stream.
+ * Words per meshlet in the baked meshletData records the CPU reads (the GPU reads a repacked
+ * copy, see {@link MESHLET_GPU_U32S}). Mixed u32/f32; f32 fields are IEEE-754 bit patterns in
+ * the u32 stream.
  *
  * Word layout:
  * - [0] u32 meshletVerticesOffset (page-local, in meshletVertices entries)
@@ -61,6 +62,100 @@ export const MESHLET_DATA = {
     UV_EXTENT: 30,
     BIRTH_GROUP: 31     // runtime only: local replacement representative, stamped over reserved
 };
+
+/**
+ * Words per GPU meshlet record. The world repacks each baked record ({@link MESHLET_DATA})
+ * into this (see packMeshletRecords): the fields shared by a replacement group (its bounds and
+ * error) live once in the group's cut row instead ({@link CUT_ROW}), the parent fields no
+ * shader reads are dropped, the cone apex becomes a distance along the axis (the bake places it
+ * on the axis through the sphere centre), and the page-local offsets and counts share words.
+ *
+ * Records are not resident per meshlet: they sit in a block per page-pool slot, filled as the
+ * page installs, and shaders address them by a meshlet ref ({@link MESHLET_REF_SLOT_SHIFT}).
+ *
+ * @type {number}
+ */
+export const MESHLET_GPU_U32S = 14;
+
+/**
+ * Word offsets into a GPU meshlet record (see {@link MESHLET_GPU_U32S}).
+ *
+ * @ignore
+ */
+export const MESHLET_GPU = {
+    SPHERE: 0,          // 4 f32: cx, cy, cz, r
+    CONE_AXIS: 4,       // 3 f32
+    CONE_CUTOFF: 7,     // f32, >= 1 disables the cone test
+    CONE_APEX_T: 8,     // f32: apex = sphere centre - axis * t, pushed back to stay conservative
+    OFFSETS: 9,         // u32: verticesOffset | triangleOffset << 16 (both page-local)
+    COUNTS: 10,         // u32: triangleCount | vertexCount << 9 | flags << 18
+    UV_EXTENT: 11,
+    CLUSTER_ERROR: 12,  // f32: the error of the group the meshlet is a member of
+    MESHLET: 13         // u32: primitive-local meshlet index (its pair bit)
+};
+
+/**
+ * A meshlet ref, what the cut emits and draw records carry: the page-pool slot of the
+ * meshlet's page shifted by this, or'd with the meshlet's index within its page. On a compact
+ * page that index is the meshlet's UV box slot ({@link MESHLET_PAGE_SLOT_SHIFT}); other pages
+ * number their meshlets in order. Valid for the frame it was emitted in only - a slot changes
+ * page when the residency evicts.
+ *
+ * @type {number}
+ * @ignore
+ */
+export const MESHLET_REF_SLOT_SHIFT = 10;
+
+/** Meshlets a page may hold: the page-local part of a meshlet ref. @type {number} @ignore */
+export const MESHLET_REF_PAGE_MESHLETS = 1 << MESHLET_REF_SLOT_SHIFT;
+
+/**
+ * Words per drawable child in a cut row's child list (and per root in a root list): the
+ * primitive-local start of the group the meshlet is born in (MESHLET_NO_PARENT for none), then
+ * its page ref - the world page shifted by {@link MESHLET_REF_SLOT_SHIFT}, or'd with its index
+ * in the page - which the emit turns into a meshlet ref through the residency.
+ *
+ * @type {number}
+ * @ignore
+ */
+export const CUT_CHILD_U32S = 2;
+
+/**
+ * Bit layout of {@link MESHLET_GPU}.COUNTS.
+ *
+ * @ignore
+ */
+export const MESHLET_GPU_COUNT_BITS = 9;
+export const MESHLET_GPU_FLAGS_SHIFT = 18;
+
+/**
+ * Word offsets into a replacement group's row of the cut tables (and, with the group fields
+ * unused, a primitive's root header). The rest of the row follows the header: its parents
+ * (three words each), pages, owned tasks and children.
+ *
+ * @ignore
+ */
+export const CUT_ROW = {
+    REPRESENTATIVE: 0,  // world-global first coarse member; its pair bit flags the group refined
+    PARENT_COUNT: 1,
+    PAGE_START: 2,      // absolute offset of the page list
+    PAGE_COUNT: 3,
+    FINE_INDICES: 4,
+    COARSE_INDICES: 5,  // root header: the draw bucket
+    FINE_RECORDS: 6,
+    COARSE_RECORDS: 7,
+    GROUP_SPHERE: 8,    // 4 f32: the bounds every coarse member shares
+    GROUP_ERROR: 12,    // f32: the members' cluster error
+    LOD_LEVEL: 13
+};
+
+/**
+ * Words in a cut row header (see {@link CUT_ROW}).
+ *
+ * @type {number}
+ * @ignore
+ */
+export const CUT_ROW_HEADER_U32S = 14;
 
 /**
  * Words per row of the objectData buffer. The buffer holds one row per instance, then one row
@@ -230,7 +325,7 @@ export const MESHLET_INDEX_WRITE_WORKGROUP = 64;
  */
 export const MESHLET_INDEX_WRITE_RECORDS = 8;
 
-/** u32 per draw record: [instance, meshlet, base index offset, bucket]. @type {number} */
+/** u32 per draw record: [instance, meshlet ref, base index offset, bucket]. @type {number} */
 export const RECORD_U32S = 4;
 
 /** u32 per DrawIndexedIndirect argument block, as WebGPU defines it. @type {number} */
@@ -598,6 +693,19 @@ export const PAGE_FLAG_COMPACT = 1 << 3;
 
 /** Page header version of a {@link PAGE_FLAG_COMPACT} page. @type {number} */
 export const PAGE_FORMAT_VERSION_COMPACT = 3;
+
+/**
+ * A v4 page (header version {@link PAGE_FORMAT_VERSION_RECORDS}, always with
+ * {@link PAGE_FLAG_COMPACT}): a compact page that also carries its meshlets' GPU records
+ * ({@link MESHLET_GPU}), one per page slot, between the header and the positions. A world whose
+ * pages all carry them reads records straight from the page pool.
+ *
+ * @type {number}
+ */
+export const PAGE_FLAG_RECORDS = 1 << 4;
+
+/** Page header version of a {@link PAGE_FLAG_RECORDS} page. @type {number} */
+export const PAGE_FORMAT_VERSION_RECORDS = 4;
 
 /** f32 words per meshlet per UV channel in a compact page's UV box table: origin u, v, extent u, v. @type {number} */
 export const PAGE_UV_BOX_WORDS = 4;

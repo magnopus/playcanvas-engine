@@ -62,9 +62,6 @@ class MeshletCutData {
     /** @type {StorageBuffer} - per instance its root header offset, then the group rows. */
     groups;
 
-    /** @type {StorageBuffer} - per meshlet its parent and birth group. */
-    selectionTopology;
-
     /**
      * @param {GraphicsDevice} device - Device.
      * @param {Uint32Array|MeshletRecordSource} meshlets - World records, whole or one primitive at
@@ -79,9 +76,6 @@ class MeshletCutData {
         // per primitive (by its first meshlet), its root header offset
         const primitives = new Map();
         const floorPages = new Map();
-        // each meshlet's two cut links (parent and birth group), contiguous so the cut emit reads
-        // them without fetching the 128-byte geometry records
-        const topology = new Uint32Array(records.count * 2);
         const instanceCount = instances.count;
         // Leading words [0, instanceCount): each instance's root header offset in cutGroups.
         for (let i = 0; i < instanceCount; i++) words.push1(0);
@@ -102,10 +96,6 @@ class MeshletCutData {
                     if (!(floorPages.get(page) >= table.floor[f + 1])) floorPages.set(page, table.floor[f + 1]);
                 }
                 rootOffset = relocateCutTable(table, words, first, pageBase, bucketOfMeshletFlags(source[M.FLAGS]));
-                for (let m = 0; m < count; m++) {
-                    topology[(first + m) * 2] = source[m * MESHLET_DATA_U32S + M.PARENT];
-                    topology[(first + m) * 2 + 1] = table.birth[m];
-                }
                 records.done(first, source);
                 primitives.set(first, rootOffset);
             }
@@ -118,14 +108,11 @@ class MeshletCutData {
             return buffer;
         };
         this.groups = create(words.view());
-        this.selectionTopology = new StorageBuffer(device, Math.max(topology.byteLength, 16), BUFFERUSAGE_COPY_DST);
-        if (topology.length) this.selectionTopology.write(0, topology);
         this.floorPages = Array.from(floorPages.keys()).sort((a, b) => (floorPages.get(b) - floorPages.get(a)) || (a - b));
     }
 
     destroy() {
         this.groups.destroy();
-        this.selectionTopology.destroy();
     }
 }
 

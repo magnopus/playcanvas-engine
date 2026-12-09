@@ -1,5 +1,5 @@
 import { Debug } from '../../../core/debug.js';
-import { MESHLET_DATA_U32S } from '../../../scene/meshlet/constants.js';
+import { CUT_BYTES_PER_MESHLET } from '../../../scene/meshlet/meshlet-world-budget.js';
 
 /**
  * @import { GraphicsDevice } from '../../../platform/graphics/graphics-device.js'
@@ -86,8 +86,8 @@ const groupComponents = (components) => {
 };
 
 /**
- * The meshlet limit per world: `maxWorldMeshlets`, clamped so a world's meshlet records fit one
- * storage binding.
+ * The meshlet limit per world: `maxWorldMeshlets`, clamped so a world's cut tables, its largest
+ * per-meshlet buffer, fit one storage binding.
  *
  * @param {GraphicsDevice} device - The graphics device.
  * @param {number} maxWorldMeshlets - The configured limit.
@@ -101,7 +101,7 @@ const worldMeshletLimit = (device, maxWorldMeshlets) => {
         limits?.maxBufferSize ?? Number.MAX_SAFE_INTEGER,
         limits?.maxStorageBufferBindingSize ?? Number.MAX_SAFE_INTEGER
     );
-    return Math.max(Math.min(maxWorldMeshlets, Math.floor(bytes / (MESHLET_DATA_U32S * 4))), 1);
+    return Math.max(Math.min(maxWorldMeshlets, Math.floor(bytes / CUT_BYTES_PER_MESHLET)), 1);
 };
 
 /**

@@ -1,10 +1,19 @@
 import { Debug } from '../../core/debug.js';
 import {
-    claimWordCount, MATERIAL_RECORD_U32S, MESHLET_DATA_U32S, OBJECT_DATA_U32S, RECORD_U32S, ROOT_LIST_U32S
+    claimWordCount, MATERIAL_RECORD_U32S, OBJECT_DATA_U32S, RECORD_U32S, ROOT_LIST_U32S
 } from './constants.js';
 import { DEMAND_SLOT_RESERVE } from './streaming/meshlet-residency.js';
 
 const BYTES_PER_MB = 1024 * 1024;
+
+/**
+ * Bytes per meshlet of the cut tables, an upper estimate: the group rows (header, parents, pages,
+ * owned tasks) and each meshlet's child entry. The largest per-meshlet buffer a world keeps.
+ *
+ * @type {number}
+ * @ignore
+ */
+const CUT_BYTES_PER_MESHLET = 60;
 
 // Least the draw index budget is resolved to, whatever the geometry budget leaves for it: 4M
 // indices. Root admission takes instances nearest first, so any real capacity draws the closest
@@ -103,7 +112,8 @@ const visWordCount = (pairs, instances) => Math.max(Math.ceil((pairs + instances
  * per-view costs that goes to the draw working set.
  * @param {number} settings.cameraViews - Camera views to budget for.
  * @param {number} settings.shadowViews - Shadow views to budget for.
- * @param {number} settings.pageSizeBytes - Bytes per page.
+ * @param {number} settings.pageSizeBytes - Bytes per page-pool slot: the page and its meshlet
+ * records.
  * @param {MeshletBudgetCounts} counts - Scene totals.
  * @returns {MeshletResolvedBudget|null} The resolved budget, or null when unbudgeted (size the
  * page pool to every page).
@@ -116,10 +126,10 @@ function resolveMeshletBudget(settings, counts) {
 
     const pairWords = visWordCount(pairs, totalInstances);
     const claimWords = claimWordCount(pairs, totalInstances);
-    // Group headers and membership lists, packed selection links, per-instance root offsets
-    // and cell tables.
-    const cutBytes = totalMeshlets * (56 + 8) + totalInstances * 44;
-    const fixed = cutBytes + lightmapBytes + totalMeshlets * MESHLET_DATA_U32S * 4 +      // meshletData
+    // Group rows and child entries, per-instance root offsets and cell tables. Meshlet records
+    // live in the page pool's slots (pageSizeBytes counts them).
+    const cutBytes = totalMeshlets * CUT_BYTES_PER_MESHLET + totalInstances * 44;
+    const fixed = cutBytes + lightmapBytes +
         (totalInstances + totalPrimitiveRows) * OBJECT_DATA_U32S * 4 +  // objectData
         totalPages * 4 +                                       // residency
         (totalPages + totalMaterialRows) * 4 +                 // requests + texel-rate marks
@@ -202,4 +212,4 @@ function resolveMeshletBudget(settings, counts) {
     };
 }
 
-export { resolveMeshletBudget, rootListItems, visWordCount };
+export { CUT_BYTES_PER_MESHLET, resolveMeshletBudget, rootListItems, visWordCount };

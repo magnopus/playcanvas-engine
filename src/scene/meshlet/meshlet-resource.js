@@ -1,5 +1,8 @@
 import { Debug } from '../../core/debug.js';
-import { MESHLET_DATA, MESHLET_DATA_U32S, MESHLET_NO_PARENT, PAGE_TABLE_FIELDS } from './constants.js';
+import {
+    MESHLET_DATA, MESHLET_DATA_U32S, MESHLET_NO_PARENT, MESHLET_PAGE_SLOT_SHIFT, MESHLET_REF_PAGE_MESHLETS, PAGE_FLAG_COMPACT, PAGE_TABLE,
+    PAGE_TABLE_FIELDS
+} from './constants.js';
 import { buildCutTable } from './meshlet-cut-table.js';
 import { MeshletInstanceList } from './meshlet-instance-list.js';
 
@@ -125,6 +128,38 @@ const primitiveStats = (prim) => {
 };
 
 /**
+ * Gives every meshlet its index within its page in the high bits of its uvChannelMask word,
+ * which meshlet refs carry (see MESHLET_REF_SLOT_SHIFT). A compact page's bake already stores
+ * it there (the meshlet's UV box slot); other pages are numbered here in meshlet order across
+ * the resource's primitives. Run whenever records are installed, as they are views of the GLB.
+ *
+ * @param {MeshletPrimitive[]} primitives - The resource's primitives, records resident.
+ * @param {{ pageCount: number, pageTable: Uint32Array }} manifest - The stream manifest.
+ * @ignore
+ */
+const assignPageSlots = (primitives, manifest) => {
+    const table = manifest.pageTable;
+    const next = new Uint16Array(manifest.pageCount);
+    for (const prim of primitives) {
+        const data = prim.meshletData;
+        for (let m = 0; m < prim.meshletCount; m++) {
+            const row = m * MESHLET_DATA_U32S;
+            const page = data[row + MESHLET_DATA.PAGE];
+            let slot;
+            if (table[page * PAGE_TABLE_FIELDS + PAGE_TABLE.FLAGS] & PAGE_FLAG_COMPACT) {
+                slot = data[row + MESHLET_DATA.UV_CHANNEL_MASK] >>> MESHLET_PAGE_SLOT_SHIFT;
+            } else {
+                slot = next[page]++;
+                data[row + MESHLET_DATA.UV_CHANNEL_MASK] = ((data[row + MESHLET_DATA.UV_CHANNEL_MASK] & 0xFFFF) | (slot << MESHLET_PAGE_SLOT_SHIFT)) >>> 0;
+            }
+            if (slot >= MESHLET_REF_PAGE_MESHLETS) {
+                throw new Error(`MeshletResource: page ${page} holds more than ${MESHLET_REF_PAGE_MESHLETS} meshlets.`);
+            }
+        }
+    }
+};
+
+/**
  * Parsed streamed-meshlet asset: the resident per-meshlet records of every primitive plus the
  * MAG_meshlets_stream v2 manifest (binary page table, shard blob URIs, position grid). Created
  * by the glb parser; consumed by the meshlet world which uploads the records, streams pages and
@@ -210,6 +245,7 @@ class MeshletResource {
             'MeshletResource: page table length does not match pageCount');
         Debug.assert(primitives.every(p => p.meshletData.length === p.meshletCount * MESHLET_DATA_U32S),
             'MeshletResource: meshletData length does not match meshletCount');
+        assignPageSlots(primitives, manifest);
     }
 
     destroy() {
@@ -253,6 +289,7 @@ class MeshletResource {
             prim.meshletData = records[i];
             prim.meshletDataF32 = new Float32Array(records[i].buffer, records[i].byteOffset, records[i].length);
         });
+        assignPageSlots(this.primitives, this.manifest);
     }
 
     /**

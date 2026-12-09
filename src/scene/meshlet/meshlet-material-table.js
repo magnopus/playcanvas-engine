@@ -21,16 +21,6 @@ const bucketOfMeshletFlags = flags => ((flags & MESHLET_FLAG_ALPHA_MASKED) ? MES
     ((flags & MESHLET_FLAG_TWO_SIDED) ? MESHLET_BUCKET_OPAQUE_TWO_SIDED : MESHLET_BUCKET_OPAQUE));
 
 /**
- * The meshlet flags that select a draw bucket - the inverse of {@link bucketOfMeshletFlags}.
- *
- * @param {number} bucket - A MESHLET_BUCKET_*.
- * @returns {number} Its MESHLET_FLAG_ALPHA_MASKED and MESHLET_FLAG_TWO_SIDED bits.
- * @ignore
- */
-const meshletFlagsOfBucket = bucket => (bucket === MESHLET_BUCKET_MASKED ? MESHLET_FLAG_ALPHA_MASKED : 0) |
-    (bucket === MESHLET_BUCKET_OPAQUE ? 0 : MESHLET_FLAG_TWO_SIDED);
-
-/**
  * A meshlet world's material table: MATERIAL_RECORD_U32S words per material row, the rows of
  * every resource concatenated in add order. A resource with a baked table contributes its
  * records verbatim (plus a synthesized fallback row when any primitive has no material); one
@@ -159,4 +149,4 @@ class MeshletMaterialTable {
     }
 }
 
-export { MeshletMaterialTable, bucketOfMeshletFlags, meshletFlagsOfBucket };
+export { MeshletMaterialTable, bucketOfMeshletFlags };

@@ -6,9 +6,9 @@ import { Mat4 } from '../../../src/core/math/mat4.js';
 import { NullGraphicsDevice } from '../../../src/platform/graphics/null/null-graphics-device.js';
 import {
     MATERIAL_FLAG_ALPHA_MASK, MATERIAL_FLAG_DOUBLE_SIDED, MATERIAL_FLAG_UNLIT, MATERIAL_RECORD, MATERIAL_SLOT_ABSENT,
-    MESHLET_BUCKET_MASKED, MESHLET_BUCKET_OPAQUE, MESHLET_BUCKET_OPAQUE_TWO_SIDED, MESHLET_COLOR_MODE, MESHLET_DATA,
-    MESHLET_DATA_U32S, MESHLET_FLAG_ALPHA_MASKED, MESHLET_FLAG_TWO_SIDED, OBJECT_DATA, OBJECT_DATA_U32S, PRIMITIVE_DATA,
-    OBJECT_FLAG_HIDDEN, OBJECT_FLAG_OUTLINED, PAGE_NOT_RESIDENT
+    MESHLET_BUCKET_MASKED, MESHLET_BUCKET_OPAQUE, MESHLET_BUCKET_OPAQUE_TWO_SIDED, MESHLET_COLOR_MODE, MESHLET_REF_SLOT_SHIFT,
+    OBJECT_BUCKET_SHIFT, OBJECT_DATA, OBJECT_DATA_U32S, PRIMITIVE_DATA,
+    OBJECT_FLAG_HIDDEN, OBJECT_FLAG_OUTLINED, PAGE_HEADER_BYTES, PAGE_NOT_RESIDENT
 } from '../../../src/scene/meshlet/constants.js';
 import { MeshletWorld } from '../../../src/scene/meshlet/meshlet-world.js';
 import { MeshletTextures } from '../../../src/scene/meshlet/textures/meshlet-textures.js';
@@ -188,10 +188,12 @@ describe('MeshletWorld', function () {
 
         it('rebases page indices of later resources and totals the capacities', function () {
             const world = build(new MeshletWorld(device), makeResource(device, { instances: 1 }), makeResource(device, { instances: 1 }));
-            const meshletData = uploaded(world.meshletDataBuffer);
-            const secondResource = MESHLETS * MESHLET_DATA_U32S;
-            expect(meshletData[0 * MESHLET_DATA_U32S + MESHLET_DATA.PAGE]).to.equal(0);
-            expect(meshletData[secondResource + 1 * MESHLET_DATA_U32S + MESHLET_DATA.PAGE], 'second resource pages start at 2').to.equal(2 + 1);
+            const pageOf = m => world._pageRefs[m] >>> MESHLET_REF_SLOT_SHIFT;
+            expect(pageOf(0)).to.equal(0);
+            expect(pageOf(MESHLETS + 1), 'second resource pages start at 2').to.equal(2 + 1);
+            // resident: every page's records go to its slot of the record pool
+            expect(world.recordPool.impl.writes.map(w => w.offset)).to.deep.equal([0, 1, 2, 3].map(slot => slot * world.recordSlotWords * 4));
+            expect(world.recordPool.byteSize).to.equal(4 * world.recordSlotWords * 4);
             expect(world.totalPages).to.equal(4);
             expect(world.recordCapacity).to.equal(2 * MESHLETS);
             expect(world.indexWorst, 'no table, flags 0: everything opaque').to.deep.equal([2 * MESHLETS * TRIANGLES * 3, 0, 0]);
@@ -221,12 +223,36 @@ describe('MeshletWorld', function () {
             world.destroy();
         });
 
-        it('derives the draw bucket from the baked material flags and restamps the meshlet flags', function () {
+        it('reads the meshlet records from the page pool when every page carries them', function () {
+            const world = new MeshletWorld(device);
+            world.poolBytes = 64 * 1024 * 1024;
+            build(world, makeResource(device, { instances: 1, pageRecords: true }));
+            expect(world.pageRecords).to.equal(true);
+            expect(world.recordPool).to.equal(null);
+            expect(world._records).to.equal(null);
+            expect(world.recordBuffer).to.equal(world.pagePool);
+            expect(world.recordSlotWords).to.equal(PAGE_BYTES / 4);
+            expect(world.recordBaseWords).to.equal(PAGE_HEADER_BYTES / 4);
+            const lit = world._litMaterials[0];
+            expect(lit.getParameter('meshletRecordPool').data).to.equal(world.pagePool);
+            expect(lit.getParameter('recordBaseWords').data).to.equal(PAGE_HEADER_BYTES / 4);
+            // a slot costs its page alone
+            expect(world.poolSlotLimit).to.equal(world.totalPages);
+            world.destroy();
+
+            // one page without records puts the world on the record pool
+            const mixed = build(new MeshletWorld(device), makeResource(device, { instances: 1, pageRecords: true }), makeResource(device, { instances: 1 }));
+            expect(mixed.pageRecords).to.equal(false);
+            expect(mixed.recordBuffer).to.equal(mixed.recordPool);
+            expect(mixed.recordBaseWords).to.equal(0);
+            mixed.destroy();
+        });
+
+        it('derives the draw bucket from the baked material flags into the instance flags', function () {
             const masked = build(new MeshletWorld(device), makeResource(device, { instances: 1, materialFlags: MATERIAL_FLAG_ALPHA_MASK | MATERIAL_FLAG_DOUBLE_SIDED }));
             expect(masked.indexWorst).to.deep.equal([0, 0, MESHLETS * TRIANGLES * 3]);
-            const flags = uploaded(masked.meshletDataBuffer)[MESHLET_DATA.FLAGS];
-            expect(flags & MESHLET_FLAG_ALPHA_MASKED).to.not.equal(0);
-            expect(flags & MESHLET_FLAG_TWO_SIDED).to.not.equal(0);
+            const objectFlags = uploaded(masked.objectDataBuffer)[OBJECT_DATA.FLAGS];
+            expect((objectFlags >>> OBJECT_BUCKET_SHIFT) & 3).to.equal(MESHLET_BUCKET_MASKED);
             masked.destroy();
 
             const twoSided = build(new MeshletWorld(device), makeResource(device, { instances: 1, materialFlags: MATERIAL_FLAG_DOUBLE_SIDED }));
@@ -254,8 +280,9 @@ describe('MeshletWorld', function () {
             const total = b.fixed + b.perView + b.pagePool + b.indices + b.records + b.cutQueue;
             expect(total).to.be.at.most(b.budget);
             expect(total).to.be.above(b.budget - 64);
-            // the pool is capped at every page; the rest of its share goes to the draw working set
-            expect(b.pagePool).to.equal(world.totalPages * world.pageSizeBytes);
+            // the pool is capped at every page (and its records); the rest of its share goes to the
+            // draw working set
+            expect(b.pagePool).to.equal(world.totalPages * (world.pageSizeBytes + world.recordSlotWords * 4));
             expect(world.pagePoolBytes).to.equal(b.pagePool);
             expect(world.indexBudgetTotal).to.equal(Math.floor(b.indices / 4));
             // one camera view: its records and cut queue are bounded by the budget, not the scene
@@ -269,7 +296,7 @@ describe('MeshletWorld', function () {
             const world = new MeshletWorld(device);
             world.poolBytes = 64;
             build(world, makeResource(device, { instances: 4 }));
-            expect(world.pagePoolBytes, 'min(pages, 64) pages').to.equal(2 * PAGE_BYTES);
+            expect(world.pagePoolBytes, 'min(pages, 64) pages').to.equal(2 * (PAGE_BYTES + world.recordSlotWords * 4));
             // the indices keep a floor: with none, root admission takes no instance and nothing draws
             expect(world.budgetBreakdown.indices).to.be.at.least(16 * 1024 * 1024);
             expect(world.indexBudgetTotal).to.be.at.least(4 * 1024 * 1024);
@@ -328,13 +355,15 @@ describe('MeshletWorld', function () {
             expect(Array.from(world.residency), 'page 0 keeps its slot').to.deep.equal([0, PAGE_NOT_RESIDENT]);
             const lit = world._litMaterials[0];
             expect(world.growPagePool(2)).to.equal(2);
-            expect(copies, 'one copy of the old pool bytes').to.deep.equal([PAGE_BYTES]);
+            expect(copies, 'one copy of the old pool bytes, one of its records').to.deep.equal([PAGE_BYTES, world.recordSlotWords * 4]);
             expect(carried.destroyed).to.equal(true);
             expect(world.pagePool.byteSize).to.equal(2 * PAGE_BYTES);
             expect(world.pagePoolVersion).to.equal(1);
             expect(lit.getParameter('pagePool').data, 'the bucket materials rebind it').to.equal(world.pagePool);
+            expect(lit.getParameter('meshletRecordPool').data).to.equal(world.recordPool);
+            expect(world.recordPool.byteSize).to.equal(2 * world.recordSlotWords * 4);
             expect(world.growPagePool(3), 'never past the limit').to.equal(2);
-            expect(copies).to.have.lengthOf(1);
+            expect(copies).to.have.lengthOf(2);
             world.destroy();
         });
 

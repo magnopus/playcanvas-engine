@@ -1,7 +1,6 @@
 import {
-    CULL_PARAMS, CULL_PARAMS_VEC4S, INDIRECT_DISPATCH_U32S, MESHLET_BUCKET_COUNT, MESHLET_BUCKET_MASKED, MESHLET_BUCKET_OPAQUE,
-    MESHLET_BUCKET_OPAQUE_TWO_SIDED, MESHLET_COUNTER, MESHLET_DISPATCH_WIDTH, MESHLET_FLAG_ALPHA_MASKED,
-    MESHLET_FLAG_TWO_SIDED, MESHLET_VISIBLE_CELLS_BASE, PAGE_NOT_RESIDENT, PAGE_REQUEST
+    CULL_PARAMS, CULL_PARAMS_VEC4S, INDIRECT_DISPATCH_U32S, MESHLET_BUCKET_COUNT, MESHLET_COUNTER, MESHLET_DISPATCH_WIDTH,
+    MESHLET_VISIBLE_CELLS_BASE, OBJECT_BUCKET_SHIFT, PAGE_NOT_RESIDENT, PAGE_REQUEST
 } from '../constants.js';
 
 /**
@@ -82,7 +81,8 @@ export const meshletDispatchArgsWGSL = /* wgsl */ `
 
 /**
  * The per-bucket index capacities (`uniform indexCapacity0..2`) and the bucket helpers:
- * `meshletBucket(flags)` maps meshlet flags to a draw bucket (MESHLET_BUCKET_*),
+ * `meshletBucket(objectFlags)` reads an instance's draw bucket (MESHLET_BUCKET_*) from its
+ * objectData flags (OBJECT_BUCKET_SHIFT),
  * `meshletBucketCapacity(bucket)` and `meshletBucketBase(bucket)` give its range of the index
  * buffer, where the buckets are contiguous in bucket order.
  *
@@ -91,10 +91,8 @@ export const meshletDispatchArgsWGSL = /* wgsl */ `
 export const meshletBucketWGSL = /* wgsl */ `
     ${Array.from({ length: MESHLET_BUCKET_COUNT }, (_, b) => `uniform indexCapacity${b} : u32;`).join('\n    ')}
 
-    fn meshletBucket(flags: u32) -> u32 {
-        let alphaMasked = (flags & ${MESHLET_FLAG_ALPHA_MASKED}u) != 0u;
-        let twoSided = (flags & ${MESHLET_FLAG_TWO_SIDED}u) != 0u;
-        return select(select(${MESHLET_BUCKET_OPAQUE}u, ${MESHLET_BUCKET_OPAQUE_TWO_SIDED}u, twoSided), ${MESHLET_BUCKET_MASKED}u, alphaMasked);
+    fn meshletBucket(objectFlags: u32) -> u32 {
+        return min((objectFlags >> ${OBJECT_BUCKET_SHIFT}u) & 3u, ${MESHLET_BUCKET_COUNT - 1}u);
     }
 
     fn meshletBucketCapacity(bucket: u32) -> u32 {

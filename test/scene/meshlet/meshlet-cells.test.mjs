@@ -2,7 +2,8 @@ import { expect } from 'chai';
 
 import { createCutFixture } from './meshlet-cut-fixture.mjs';
 import {
-    MESHLET_CELL_SIZE, MESHLET_CUT_ROOT_CHUNK, MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_NO_PARENT
+    CUT_CHILD_U32S, CUT_ROW_HEADER_U32S, MESHLET_CELL_SIZE, MESHLET_CUT_ROOT_CHUNK, MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_NO_PARENT,
+    MESHLET_REF_SLOT_SHIFT
 } from '../../../src/scene/meshlet/constants.js';
 import { MeshletCells } from '../../../src/scene/meshlet/meshlet-cells.js';
 import { MeshletCutData } from '../../../src/scene/meshlet/meshlet-cut-data.js';
@@ -109,7 +110,7 @@ describe('MeshletCutData queue ownership', function () {
                 const ownedStart = words[offset + 2] + words[offset + 3];
                 // the children list follows the owned task list
                 const childStart = ownedStart + 1 + words[ownedStart];
-                offset = childStart + 1 + words[childStart];
+                offset = childStart + 1 + words[childStart] * CUT_CHILD_U32S;
             }
             expect(groupTasks.length).to.be.above(1);
             const owners = new Map();
@@ -126,7 +127,7 @@ describe('MeshletCutData queue ownership', function () {
                 if (parentCount === 0) {
                     expect(owner).to.equal('root');
                 } else {
-                    expect(owner, 'owned by its first parent').to.equal(rowOf.get(words[offset + 8]));
+                    expect(owner, 'owned by its first parent').to.equal(rowOf.get(words[offset + CUT_ROW_HEADER_U32S]));
                 }
             });
         } finally {
@@ -143,6 +144,8 @@ describe('MeshletCutData queue ownership', function () {
             const rootOffset = words[0];
             const first = instances.first(0);
             const parentOf = m => meshlets[m * MESHLET_DATA_U32S + M.PARENT];
+            // the fixture puts meshlet m alone on page m, so a child entry's page ref names it
+            const entries = (start, count) => Array.from({ length: count }, (_, k) => words[start + k * CUT_CHILD_U32S + 1] >>> MESHLET_REF_SLOT_SHIFT);
             const listAfterOwned = (offset) => {
                 const ownedStart = words[offset + 2] + words[offset + 3];
                 return ownedStart + 1 + words[ownedStart];
@@ -150,19 +153,19 @@ describe('MeshletCutData queue ownership', function () {
             const seen = [];
             for (let offset = 1; offset < rootOffset;) {
                 const childStart = listAfterOwned(offset);
-                const children = Array.from(words.subarray(childStart + 1, childStart + 1 + words[childStart]));
+                const children = entries(childStart + 1, words[childStart]);
                 const representative = words[offset] - first;
                 expect(children.length).to.be.above(0);
                 children.forEach(child => expect(parentOf(child), `child ${child}`).to.equal(representative));
                 seen.push(...children);
-                offset = childStart + 1 + words[childStart];
+                offset = childStart + 1 + words[childStart] * CUT_CHILD_U32S;
             }
             // the roots: chunk count, then each chunk's count and members
             const chunkStart = listAfterOwned(rootOffset);
             const roots = [];
             for (let k = 0; k < words[chunkStart]; k++) {
-                const chunk = chunkStart + 1 + k * (MESHLET_CUT_ROOT_CHUNK + 1);
-                roots.push(...words.subarray(chunk + 1, chunk + 1 + words[chunk]));
+                const chunk = chunkStart + 1 + k * (MESHLET_CUT_ROOT_CHUNK * CUT_CHILD_U32S + 1);
+                roots.push(...entries(chunk + 1, words[chunk]));
             }
             roots.forEach(root => expect(parentOf(root)).to.equal(MESHLET_NO_PARENT));
             // every meshlet is a candidate exactly once: as one group's child, or as a root

@@ -1,12 +1,12 @@
 import {
-    CULL_PARAMS, CUT_BUDGET, MESHLET_COUNTER, MESHLET_CUT_INVALID, MESHLET_CUT_ROOT_FLAG, MESHLET_LIST_WORKGROUP,
-    MESHLET_NO_PARENT
+    CULL_PARAMS, CUT_BUDGET, CUT_CHILD_U32S, CUT_ROW, CUT_ROW_HEADER_U32S, MESHLET_COUNTER, MESHLET_CUT_INVALID, MESHLET_CUT_ROOT_FLAG,
+    MESHLET_LIST_WORKGROUP, MESHLET_NO_PARENT, MESHLET_REF_SLOT_SHIFT
 } from '../constants.js';
 import {
     meshletBucketWGSL, meshletCullParamsWGSL, meshletCullVolumeWGSL, meshletDispatchArgsWGSL, meshletDispatchGroupWGSL, meshletRequestPagesWGSL,
     meshletStridedMainWGSL
 } from './meshlet-cull-common-wgsl.js';
-import { meshletStructsWGSL, meshletDataWGSL, meshletObjectDataWGSL } from './meshlet-page-wgsl.js';
+import { meshletStructsWGSL, meshletObjectDataWGSL } from './meshlet-page-wgsl.js';
 
 /**
  * Shared declarations and the per-task body of the cut stage: `cutTask(task)` decides one
@@ -22,7 +22,6 @@ const cutShader = entry => /* wgsl */ `
     uniform freeBase: u32;
     uniform recordCapacity: u32;
     ${meshletBucketWGSL}
-    ${meshletDataWGSL}
     ${meshletObjectDataWGSL}
     var<storage, read> cutGroups: array<u32>;
     ${meshletCullParamsWGSL}
@@ -60,23 +59,25 @@ const cutShader = entry => /* wgsl */ `
         // several different ancestor groups, all of which must have refined. Members under an
         // off-frustum parent were never charged (see below).
         for (var c = 0u; c < parentCount; c++) {
-            let parent = cutGroups[offset + 8u + c * 3u];
+            let parent = cutGroups[offset + ${CUT_ROW_HEADER_U32S}u + c * 3u];
             if (!bitSet(object.firstPairBit + parent)) { return false; }
             if (bitSet(uniform.freeBase + object.firstPairBit + parent)) {
-                unchargedIndices += cutGroups[offset + 9u + c * 3u];
-                unchargedRecords += cutGroups[offset + 10u + c * 3u];
+                unchargedIndices += cutGroups[offset + ${CUT_ROW_HEADER_U32S + 1}u + c * 3u];
+                unchargedRecords += cutGroups[offset + ${CUT_ROW_HEADER_U32S + 2}u + c * 3u];
             }
         }
-        let group = meshletData[first];
-        let bucket = meshletBucket(group.flags);
+        // the group's shared bounds and error ride in its row; the bucket is the primitive's
+        let groupSphere = bitcast<vec4f>(vec4u(cutGroups[offset + ${CUT_ROW.GROUP_SPHERE}u], cutGroups[offset + ${CUT_ROW.GROUP_SPHERE + 1}u],
+                                               cutGroups[offset + ${CUT_ROW.GROUP_SPHERE + 2}u], cutGroups[offset + ${CUT_ROW.GROUP_SPHERE + 3}u]));
+        let bucket = meshletBucket(object.flags);
         // this bucket's threshold, and its ratio to the base one for the camera LOD test
         let bucketLod = uniform.cullParams[${CULL_PARAMS.BUCKET_LOD}u][bucket];
-        let center = (meshletInstanceMatrix(instance) * vec4f(group.groupSphere.xyz, 1.0)).xyz;
-        let radius = group.groupSphere.w * object.maxScale;
+        let center = (meshletInstanceMatrix(instance) * vec4f(groupSphere.xyz, 1.0)).xyz;
+        let radius = groupSphere.w * object.maxScale;
         let ortho = uniform.cullParams[${CULL_PARAMS.STREAMING}u].y;
         let distanceToGroup = max(distance(center, uniform.cullParams[${CULL_PARAMS.CAMERA}u].xyz) - radius, 1e-5);
         let scale = select(uniform.cullParams[${CULL_PARAMS.CAMERA}u].w / distanceToGroup, ortho, ortho > 0.0);
-        let worldError = group.clusterError * object.maxScale;
+        let worldError = bitcast<f32>(cutGroups[offset + ${CUT_ROW.GROUP_ERROR}u]) * object.maxScale;
         var refine = worldError * scale > bucketLod;
         // Shadow views also refine as far as the viewing camera does. A far cascade's texel
         // spans metres, and a caster simplified to a few of them stands proud of the surface
@@ -190,7 +191,7 @@ export const meshletCutQueueWGSL = cutShader(/* wgsl */ `
         // root lists ride the queue for the emit pass only
         if ((task.x & ${MESHLET_CUT_ROOT_FLAG}u) != 0u) { return; }
         let offset = task.y;
-        if (meshletData[cutGroups[offset]].lodLevel < uniform.stageLevel) {
+        if (cutGroups[offset + ${CUT_ROW.LOD_LEVEL}u] < uniform.stageLevel) {
             let slot = atomicAdd(&counters[${MESHLET_COUNTER.CUT_QUEUE_END}u], 1u);
             if (slot < uniform.queueCapacity) { cutQueue[slot] = task; }
             // the emit pass visits the task where it is decided, not where it waited
@@ -246,13 +247,13 @@ export const meshletCutEmitWGSL = /* wgsl */ `
     uniform freeBase: u32;
     uniform recordCapacity: u32;
     uniform queueCapacity: u32;
-    ${meshletDataWGSL}
     ${meshletObjectDataWGSL}
     var<storage, read> cutGroups: array<u32>;
     var<storage, read> cutQueue: array<vec2u>;
     var<storage, read> claimBits: array<u32>;
-    var<storage, read> selectionTopology: array<vec2u>;
+    var<storage, read> residency: array<u32>;
     var<storage, read_write> counters: array<atomic<u32>>;
+    // (instance, meshlet ref) per drawn meshlet
     var<storage, read_write> selectedMeshlets: array<vec2u>;
 
     fn bitSet(bit: u32) -> bool {
@@ -260,13 +261,19 @@ export const meshletCutEmitWGSL = /* wgsl */ `
     }
     ${meshletDispatchGroupWGSL}
 
-    // drawn unless its own group refined, and only when it has triangles: a cull-to-empty bake
-    // (gltf-tools cullToEmpty, alpha-masked primitives) caps the DAG with triangle-less roots
-    fn emits(firstMeshlet: u32, local: u32, pairBase: u32) -> bool {
-        let meshlet = firstMeshlet + local;
-        let birth = selectionTopology[meshlet].y;
-        if (birth != ${MESHLET_NO_PARENT}u && bitSet(pairBase + birth)) { return false; }
-        return meshletData[meshlet].triangleCount != 0u;
+    // a child entry (CUT_CHILD_U32S at entry) is drawn unless its own (birth) group refined;
+    // the lists hold only clusters with triangles
+    fn emits(entry: u32, pairBase: u32) -> bool {
+        let birth = cutGroups[entry];
+        return birth == ${MESHLET_NO_PARENT}u || !bitSet(pairBase + birth);
+    }
+
+    // the meshlet ref of a child entry: its page is resident, as the group that lists it
+    // refined (or the root admission admitted it) only once its pages were
+    fn meshletRefOf(entry: u32) -> u32 {
+        let pageRef = cutGroups[entry + 1u];
+        let slot = residency[pageRef >> ${MESHLET_REF_SLOT_SHIFT}u];
+        return (slot << ${MESHLET_REF_SLOT_SHIFT}u) | (pageRef & ${(1 << MESHLET_REF_SLOT_SHIFT) - 1}u);
     }
 
     fn meshletItemGroups() -> u32 {
@@ -286,10 +293,9 @@ export const meshletCutEmitWGSL = /* wgsl */ `
         var instance = entry.x & ${~MESHLET_CUT_ROOT_FLAG >>> 0}u;
         var list = entry.y;
         let pairBase = objectData[instance].firstPairBit;
-        let firstMeshlet = meshletPrimitiveData(instance).firstMeshlet;
         if ((entry.x & ${MESHLET_CUT_ROOT_FLAG}u) == 0u) {
             let offset = entry.y;
-            let groupBit = pairBase + cutGroups[offset] - firstMeshlet;
+            let groupBit = pairBase + cutGroups[offset] - meshletPrimitiveData(instance).firstMeshlet;
             // undecided, or refined off-frustum only to unblock its dependants
             if (!bitSet(groupBit) || bitSet(uniform.freeBase + groupBit)) { return; }
             // the children follow the owned task list, which follows the page list
@@ -302,7 +308,7 @@ export const meshletCutEmitWGSL = /* wgsl */ `
         var emitted = 0u;
         var mask = vec2u(0u);
         for (var k = 0u; k < count; k++) {
-            if (emits(firstMeshlet, cutGroups[list + 1u + k], pairBase)) {
+            if (emits(list + 1u + k * ${CUT_CHILD_U32S}u, pairBase)) {
                 emitted++;
                 if (k < 64u) { mask[k >> 5u] |= 1u << (k & 31u); }
             }
@@ -310,16 +316,16 @@ export const meshletCutEmitWGSL = /* wgsl */ `
         if (emitted == 0u) { return; }
         var slot = atomicAdd(&counters[${MESHLET_COUNTER.SELECTED}u], emitted);
         for (var k = 0u; k < count; k++) {
-            let local = cutGroups[list + 1u + k];
+            let child = list + 1u + k * ${CUT_CHILD_U32S}u;
             var drawn: bool;
             if (k < 64u) {
                 drawn = (mask[k >> 5u] & (1u << (k & 31u))) != 0u;
             } else {
-                drawn = emits(firstMeshlet, local, pairBase);
+                drawn = emits(child, pairBase);
             }
             if (drawn) {
                 if (slot < uniform.recordCapacity) {
-                    selectedMeshlets[slot] = vec2u(instance, local);
+                    selectedMeshlets[slot] = vec2u(instance, meshletRefOf(child));
                 }
                 slot++;
             }

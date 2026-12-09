@@ -4,7 +4,7 @@ import { NullGraphicsDevice } from '../../../src/platform/graphics/null/null-gra
 import {
     CULL_PARAMS_VEC4S, CUT_BUDGET, MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT,
     MESHLET_CELL_CULL_WORKGROUP, MESHLET_CELL_SIZE, MESHLET_COUNTER, MESHLET_COUNTER_CLEAR_U32S, MESHLET_CULL_SLICE,
-    MESHLET_DATA, MESHLET_DATA_U32S, MESHLET_DISPATCH_WIDTH, MESHLET_INDEX_WRITE_WORKGROUP, MESHLET_LIST_WORKGROUP,
+    MESHLET_GPU, MESHLET_GPU_U32S, MESHLET_DISPATCH_WIDTH, MESHLET_INDEX_WRITE_WORKGROUP, MESHLET_LIST_WORKGROUP,
     MESHLET_VISIBLE_CELLS_BASE, OBJECT_DATA, OBJECT_DATA_U32S, PRIMITIVE_DATA, RECORD_U32S, TEX_RESIDENCY_U32S
 } from '../../../src/scene/meshlet/constants.js';
 import { MeshletCullShaders } from '../../../src/scene/meshlet/meshlet-cull-shaders.js';
@@ -189,7 +189,11 @@ describe('meshlet cull shaders', function () {
     it('lay the typed struct views out exactly as the CPU-side enums describe the flat buffers', function () {
         expectLayout(pageWGSL.MESHLET_OBJECT_STRUCT, OBJECT_DATA, OBJECT_DATA_U32S);
         expectLayout(pageWGSL.MESHLET_PRIMITIVE_STRUCT, PRIMITIVE_DATA, OBJECT_DATA_U32S);
-        expectLayout(pageWGSL.MESHLET_DATA_STRUCT, MESHLET_DATA, MESHLET_DATA_U32S);
+        // meshlet records are read as words: every field has an accessor, inside the record
+        for (const [key, word] of Object.entries(MESHLET_GPU)) {
+            expect(pageWGSL.meshletRecordPoolWGSL, `${key} has an accessor`).to.include(`, ${word}u)`);
+            expect(word, key).to.be.below(MESHLET_GPU_U32S);
+        }
         expectLayout(pageWGSL.MESHLET_MATERIAL_STRUCT, MATERIAL_RECORD, MATERIAL_RECORD_U32S);
         expect(wgslLayout(pageWGSL.MESHLET_RECORD_STRUCT).size).to.equal(RECORD_U32S * 4);
         expect(wgslLayout(pageWGSL.MESHLET_TEX_RESIDENCY_STRUCT).size).to.equal(TEX_RESIDENCY_U32S * 4);

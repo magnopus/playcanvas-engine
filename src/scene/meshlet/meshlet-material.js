@@ -2,8 +2,8 @@ import { CULLFACE_NONE } from '../../platform/graphics/constants.js';
 import { ShaderMaterial } from '../materials/shader-material.js';
 import { MESHLET_BUCKET_OPAQUE } from './constants.js';
 import {
-    meshletDataWGSL, meshletDecodeDrawIndexWGSL, meshletDecodeOct16WGSL, meshletFetchVertexWGSL, meshletNormalMatrixWGSL,
-    meshletObjectDataWGSL, meshletPageLayoutWGSL, meshletRecordsWGSL, meshletStructsWGSL
+    meshletDecodeDrawIndexWGSL, meshletDecodeOct16WGSL, meshletFetchVertexWGSL, meshletNormalMatrixWGSL,
+    meshletObjectDataWGSL, meshletPageLayoutWGSL, meshletRecordPoolWGSL, meshletRecordsWGSL, meshletStructsWGSL
 } from './shaders/meshlet-page-wgsl.js';
 
 /**
@@ -22,11 +22,10 @@ const vertexWGSL = /* wgsl */ `
     uniform matrix_viewProjection : mat4x4f;
     uniform pageSizeWords : u32;
 
-    ${meshletDataWGSL}
+    ${meshletRecordPoolWGSL}
     ${meshletObjectDataWGSL}
     ${meshletRecordsWGSL('read')}
     var<storage, read> pagePool : array<u32>;
-    var<storage, read> residency : array<u32>;
 
     varying vColor : vec3f;
     varying vNormal : vec3f;

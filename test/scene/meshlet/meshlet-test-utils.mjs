@@ -2,7 +2,7 @@ import { NullGraphicsDevice } from '../../../src/platform/graphics/null/null-gra
 import { ShaderMaterial } from '../../../src/scene/materials/shader-material.js';
 import {
     MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT, MESHLET_DATA, MESHLET_DATA_U32S, MESHLET_NO_PARENT,
-    PAGE_TABLE, PAGE_TABLE_FIELDS
+    MESHLET_PAGE_SLOT_SHIFT, PAGE_FLAG_COMPACT, PAGE_FLAG_RECORDS, PAGE_TABLE, PAGE_TABLE_FIELDS
 } from '../../../src/scene/meshlet/constants.js';
 import { MeshletPrimitive, MeshletResource } from '../../../src/scene/meshlet/meshlet-resource.js';
 
@@ -114,9 +114,10 @@ export const makeViewWorld = (overrides = {}) => {
  * @param {number} [options.scale] - Uniform scale of every placement. Defaults to 1.
  * @param {number|null} [options.materialFlags] - Flags of a baked material record, or null for
  * a bake without a material table.
+ * @param {boolean} [options.pageRecords] - The pages carry their meshlet records (v4).
  * @returns {MeshletResource} The resource.
  */
-export const makeMeshletResource = (device, { instances = 2, scale = 1, materialFlags = null } = {}) => {
+export const makeMeshletResource = (device, { instances = 2, scale = 1, materialFlags = null, pageRecords = false } = {}) => {
     const prim = new MeshletPrimitive();
     prim.meshletData = new Uint32Array(TEST_MESHLETS * MESHLET_DATA_U32S);
     for (let m = 0; m < TEST_MESHLETS; m++) {
@@ -136,6 +137,18 @@ export const makeMeshletResource = (device, { instances = 2, scale = 1, material
 
     const pageTable = new Uint32Array(2 * PAGE_TABLE_FIELDS);
     pageTable[1 * PAGE_TABLE_FIELDS + PAGE_TABLE.OFFSET_LO] = TEST_PAGE_BYTES;
+    if (pageRecords) {
+        for (let p = 0; p < 2; p++) {
+            pageTable[p * PAGE_TABLE_FIELDS + PAGE_TABLE.FLAGS] = PAGE_FLAG_COMPACT | PAGE_FLAG_RECORDS;
+        }
+        // meshlet m is on page m % 2
+        pageTable[PAGE_TABLE.MESHLET_COUNT] = Math.ceil(TEST_MESHLETS / 2);
+        pageTable[PAGE_TABLE_FIELDS + PAGE_TABLE.MESHLET_COUNT] = Math.floor(TEST_MESHLETS / 2);
+        // compact pages keep their baked page slots
+        for (let m = 0; m < TEST_MESHLETS; m++) {
+            prim.meshletData[m * MESHLET_DATA_U32S + MESHLET_DATA.UV_CHANNEL_MASK] = 1 | ((m >> 1) << MESHLET_PAGE_SLOT_SHIFT);
+        }
+    }
     const manifest = {
         blobs: [{ uri: 'pages_roots.dat', byteLength: 2 * TEST_PAGE_BYTES }],
         pageTable,

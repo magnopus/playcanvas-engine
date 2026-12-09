@@ -19,6 +19,8 @@
 //   ?view=start                begin at the manifest's start pose instead of the hero view
 //   ?scale=<0.25..1>           scene render scale, TAA upscales to the output (default 0.6)
 //   ?ssao=0                    start with SSAO off
+//   ?taa=0                     start with TAA off (SSAO keeps one sampling pattern): repeatable
+//                              frames for A/B screenshots and benchmarks
 //   ?cache=1                   keep fetched bytes in an OPFS cache (a reload reads from disk)
 //   ?textures=0                skip the streamed textures, geometry only
 //   ?threshold=<px>            DAG LOD error threshold in pixels (default 1)
@@ -107,12 +109,10 @@ if (scene.version !== 1 || !scene.entities?.length) {
 // warm light
 const HERO = { position: [55.34, 6.45, 0.32], target: [46.38, 5.8, 0.53] };
 
-// Prefer Zorah's own neutral stone-terrace HDRI if present in the bake folder, falling back to
-// Rhodes Memorial. The intensity scales the sky, and the sun light with it.
-const zorahHdriUrl = `./assets/meshlets/${sceneDir}/pizzo_pernice_4k.hdr`;
-const hasZorahHdri = (await fetch(zorahHdriUrl, { method: 'HEAD' })).ok;
+// Zorah's neutral stone-terrace HDRI, shipped with the examples. The intensity scales the sky, and
+// the sun light with it.
 const HDRI = {
-    url: hasZorahHdri ? zorahHdriUrl : './assets/hdri/rhodes_memorial_4k.hdr',
+    url: './assets/hdri/pizzo_pernice_4k.hdr',
     intensity: 1.2,
     sunLuminance: 20
 };
@@ -571,17 +571,19 @@ cameraFrame.rendering.samples = 1;
 // an HDR canvas takes the scene values as they are, tone mapping would clip them
 cameraFrame.rendering.toneMapping = device.isHdr ? TONEMAP_NONE : TONEMAP_ACES2;
 cameraFrame.bloom.enabled = false;
-cameraFrame.taa.enabled = true;
+const taaOn = params.get('taa') !== '0';
+cameraFrame.taa.enabled = taaOn;
 // transmissive glass (Bistro) refracts the scene colour: without the grab it samples the engine's
 // pink missing-texture substitute. A manifest without glass skips the per-frame copy.
 cameraFrame.rendering.sceneColorMap = !!scene.sceneColorMap;
 // The scene renders at a fraction of the output and TAA accumulates the jittered frames back to full
 // resolution, so the meshlet raster, the lit shading and the HZB all run on fewer pixels (the DAG
-// cut measures against the scaled scene target too). ?scale=1 renders at full resolution.
+// cut measures against the scaled scene target too). ?scale=1 renders at full resolution, as does
+// the scene with TAA off: nothing else upscales it.
 const renderScale = math.clamp(parseFloat(params.get('scale') ?? '0.6') || 0.6, 0.25, 1);
-cameraFrame.rendering.renderTargetScale = renderScale;
-cameraFrame.taa.upscale = renderScale < 1;
-cameraFrame.rendering.sharpness = renderScale < 1 ? 0.5 : 0;
+cameraFrame.rendering.renderTargetScale = taaOn ? renderScale : 1;
+cameraFrame.taa.upscale = taaOn && renderScale < 1;
+cameraFrame.rendering.sharpness = taaOn && renderScale < 1 ? 0.5 : 0;
 // SSAO in combine mode: the meshlet material does not sample the AO texture the 'lighting' mode
 // relies on. A lower power than the default keeps the carving's creases from crushing to black.
 const ssaoOn = params.get('ssao') !== '0';
@@ -591,7 +593,7 @@ Object.assign(cameraFrame.ssao, {
     ...SSAO,
     // a new sampling pattern each frame, which TAA averages away: the fixed per-pixel noise
     // otherwise survives the blur as a pattern on the carving
-    randomize: true,
+    randomize: taaOn,
     samples: 16,
     scale: 1
 });
@@ -636,7 +638,7 @@ data.set('data', {
     ssaoRadius: SSAO.radius,
     ssaoIntensity: SSAO.intensity,
     ssaoPower: SSAO.power,
-    taa: true,
+    taa: taaOn,
     renderScale,
     occlusion: true,
     occlusionAdmission: true,
@@ -687,7 +689,7 @@ for (const key of ['Radius', 'Intensity', 'Power']) {
 // upscaling is part of the TAA resolve, so without TAA a reduced scale is a bilinear stretch
 const applyResolution = () => {
     const taa = data.get('data.taa');
-    const scale = data.get('data.renderScale');
+    const scale = taa ? data.get('data.renderScale') : 1;
     cameraFrame.taa.enabled = taa;
     cameraFrame.ssao.randomize = taa;
     cameraFrame.taa.upscale = taa && scale < 1;

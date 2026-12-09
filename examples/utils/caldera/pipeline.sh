@@ -6,12 +6,15 @@
 #   CLUTTER=trees CLUTTER_ONLY=1  bake only that, leaving the district's existing bake alone
 set -u
 setopt pipefail
-# CALDERA: Caldera checkout, GLTF_TOOLS: gltf-tools checkout, PY: python with usd-core + numpy
+# CALDERA: Caldera checkout, GLTF_TOOLS: gltf-tools checkout, PY: python with usd-core + numpy,
+# CALDERA_OUT: bake folder (default examples/assets/meshlets/caldera; the example reads another
+# through ?base=)
 PY=${PY:-python3}
 HERE=${0:A:h}
 export CALDERA_RAW=${CALDERA_RAW:-$PWD/caldera-raw}
 RAW=$CALDERA_RAW
-OUT=$HERE/../../assets/meshlets/caldera
+export CALDERA_OUT=${CALDERA_OUT:-$HERE/../../assets/meshlets/caldera}
+OUT=$CALDERA_OUT
 TOOLS=${GLTF_TOOLS:?set GLTF_TOOLS to the gltf-tools checkout}
 mkdir -p $RAW $OUT
 free_gb() { df -g $1 | awk 'NR==2 {print $4}'; }

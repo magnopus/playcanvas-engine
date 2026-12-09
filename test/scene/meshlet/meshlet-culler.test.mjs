@@ -58,7 +58,6 @@ const storage = (byteSize = 16) => ({
 const makeWorld = () => ({
     cut: {
         groups: storage(),
-        selectionTopology: storage(),
         stageLevels: [1]
     },
     cells: { cellCount: 3, boundsBuffer: storage(), radiiBuffer: storage(), instancesBuffer: storage() },
@@ -67,7 +66,12 @@ const makeWorld = () => ({
     pageSizeBytes: 65536,
     totalPages: 12,
     objectDataBuffer: storage(),
-    meshletDataBuffer: storage(),
+    recordPool: storage(),
+    get recordBuffer() {
+        return this.recordPool;
+    },
+    recordSlotWords: 14 * 64,
+    recordBaseWords: 0,
     residencyBuffer: storage(),
     requestsBuffer: storage(),
     pagePool: storage()
@@ -155,8 +159,9 @@ describe('MeshletCuller', function () {
         const view = makeView();
         const world = makeWorld();
         const culler = new MeshletCuller(device, world, view, shaders);
-        expect(culler.cutEmit.getParameter('selectionTopology')).to.equal(world.cut.selectionTopology);
-        for (const name of ['objectData', 'meshletData', 'cullParams[0]', 'selectedMeshlets', 'counters', 'records', 'requests', 'visBits']) {
+        expect(culler.cutEmit.getParameter('residency')).to.equal(world.residencyBuffer);
+        expect(culler.meshletCull.getParameter('meshletRecordPool')).to.equal(world.recordBuffer);
+        for (const name of ['objectData', 'meshletRecordPool', 'recordSlotWords', 'recordBaseWords', 'cullParams[0]', 'selectedMeshlets', 'counters', 'records', 'requests', 'visBits']) {
             expect(culler.meshletCull.getParameter(name), name).to.equal(culler.meshletCullPhase2.getParameter(name));
         }
         expect(culler.meshletCullPhase2.getParameter('phase')).to.equal(2);

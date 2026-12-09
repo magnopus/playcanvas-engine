@@ -9,7 +9,7 @@ import numpy as np
 from player_collision import player_collision
 
 RAW = os.environ.get('CALDERA_RAW', 'caldera-raw')
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../assets/meshlets/caldera')
+OUT = os.environ.get('CALDERA_OUT') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../assets/meshlets/caldera')
 # hotel and power_station are prefabs inside tile_p / tile_n; once those districts are baked the
 # prefab bakes would draw a second copy, so they are listed only while their district is missing
 ORDER = ['terrain', 'capital', 'airfield', 'phosphate_mine', 'beachhead', 'tile_n', 'tile_p', 'arsenal',

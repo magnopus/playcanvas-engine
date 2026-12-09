@@ -3,8 +3,9 @@ import { MeshletCutData } from './meshlet-cut-data.js';
 import { buildCutTable, fingerprintRecords } from './meshlet-cut-table.js';
 import { MeshletInstanceList } from './meshlet-instance-list.js';
 import { primitiveRootPages, primitiveStats } from './meshlet-resource.js';
-import { MeshletMaterialTable, bucketOfMeshletFlags, meshletFlagsOfBucket } from './meshlet-material-table.js';
+import { MeshletMaterialTable, bucketOfMeshletFlags } from './meshlet-material-table.js';
 import { resolveMeshletBudget, rootListItems } from './meshlet-world-budget.js';
+import { packMeshletRecords } from './meshlet-gpu-record.js';
 import { meshletBakeStamp } from './streaming/meshlet-bake-stamp.js';
 import { DEMAND_SLOT_RESERVE } from './streaming/meshlet-residency.js';
 import { Debug } from '../../core/debug.js';
@@ -18,12 +19,13 @@ import {
 import { StorageBuffer } from '../../platform/graphics/storage-buffer.js';
 import { ShaderChunks } from '../shader-lib/shader-chunks.js';
 import { OBJECT_BUCKET_SHIFT, OBJECT_FLAG_NO_SHADOW,
-    MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT, MESHLET_DATA, MESHLET_DATA_U32S,
-    MESHLET_FLAG_ALPHA_MASKED, MESHLET_FLAG_TWO_SIDED, MESHLET_MAX_UV_CHANNELS,
+    MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT, MESHLET_DATA, MESHLET_DATA_U32S, MESHLET_GPU_U32S,
+    MESHLET_MAX_UV_CHANNELS, MESHLET_PAGE_SLOT_SHIFT, MESHLET_REF_PAGE_MESHLETS,
+    MESHLET_REF_SLOT_SHIFT,
     OBJECT_DATA, OBJECT_DATA_U32S, OBJECT_FLAG_HAS_TANGENTS, OBJECT_FLAG_HAS_COLORS,
     PRIMITIVE_DATA,
     OBJECT_FLAG_HIDDEN, OBJECT_FLAG_HOVERED, OBJECT_FLAG_OUTLINED,
-    PAGE_NOT_RESIDENT, PAGE_TABLE, PAGE_TABLE_FIELDS,
+    PAGE_FLAG_RECORDS, PAGE_HEADER_BYTES, PAGE_NOT_RESIDENT, PAGE_TABLE, PAGE_TABLE_FIELDS,
     TEXEL_RATE_PER_MIP, MESHLET_COLOR_MODE } from './constants.js';
 import { createMeshletLitMaterial } from './meshlet-lit-material.js';
 import { createMeshletMaterial } from './meshlet-material.js';
@@ -54,8 +56,11 @@ import { MeshletTextures, MESHLET_TEX_FAMILIES } from './textures/meshlet-textur
 // uvEncoding names the v3 compact pages' unorm16 UVs; the pages flag their encoding themselves
 const KNOWN_LAYOUT_KEYS = new Set(['positions', 'normals', 'tangents', 'uvComponents', 'uvEncoding', 'colors']);
 
-// meshlet records (128 bytes each) gathered per upload while building a world: 16 MB
-const RECORD_UPLOAD_BATCH = 128 * 1024;
+// meshlet refs carry the page above the page-local index, in 32 bits
+const MAX_WORLD_PAGES = 2 ** (32 - MESHLET_REF_SLOT_SHIFT);
+
+// marks a meshlet whose records no build visited (its primitive is not placed)
+const NO_PAGE_REF = 0xFFFFFFFF;
 
 // objectData instance rows generated per upload (64 bytes each): 4 MB. Rows are generated from
 // the placements on demand rather than mirrored, so this is all the CPU holds of them.
@@ -177,12 +182,14 @@ class MeshletPickRecord {
  * @property {number} uvChannels - Most UV channels of any resource.
  * @property {boolean} anyTangents - Some resource carries tangents.
  * @property {boolean} anyColors - Some resource carries vertex colours.
+ * @property {number} maxPageMeshlets - Most meshlets in any one page.
+ * @property {boolean} pageRecords - Every page carries its meshlet records (PAGE_FLAG_RECORDS).
  * @ignore
  */
 
 /**
- * The GPU residency and instance state of a set of streamed meshlet assets: page pool, resident
- * meshletData records (rebased into one global meshlet space), per-instance objectData, material
+ * The GPU residency and instance state of a set of streamed meshlet assets: page pool and the
+ * meshlet records of its resident pages, cut tables (one global meshlet space), per-instance objectData, material
  * palette and the frame's record/index working buffers plus the draw mesh instances.
  *
  * Build is one-shot: add resources, then {@link finalize}. Incremental component add/remove goes
@@ -221,8 +228,52 @@ class MeshletWorld {
      */
     poolSlotLimit = 0;
 
-    /** @type {number} - bumped each time {@link pagePool} is replaced, so holders rebind it. */
+    /**
+     * @type {number} - bumped each time {@link pagePool} (and {@link recordPool} with it) is
+     * replaced, so holders rebind them.
+     */
     pagePoolVersion = 0;
+
+    /**
+     * @type {boolean} - every page of the world carries its meshlet records (PAGE_FLAG_RECORDS),
+     * so shaders read them from the page pool and there is no {@link recordPool}.
+     */
+    pageRecords = false;
+
+    /**
+     * @type {StorageBuffer|null} - for worlds without {@link pageRecords}: the meshlet records of
+     * each pool slot's page, a block of {@link recordSlotWords} per slot, written as the page
+     * installs (see writePageRecords).
+     */
+    recordPool = null;
+
+    /**
+     * @type {number} - words per slot of {@link recordBuffer}: the fullest page's records, or a
+     * whole page when the pages carry them.
+     */
+    recordSlotWords = MESHLET_GPU_U32S;
+
+    /** @type {number} - where a slot's records start in its {@link recordBuffer} block, in words. */
+    recordBaseWords = 0;
+
+    /**
+     * @type {Uint32Array|null} - every visited meshlet's GPU record, world-global order: the
+     * source {@link writePageRecords} copies into the record pool.
+     * @private
+     */
+    _records = null;
+
+    /** @type {Uint32Array|null} - per meshlet its world page ref (see CUT_CHILD_U32S). @private */
+    _pageRefs = null;
+
+    /** @type {Uint32Array|null} - per page, where its meshlets start in {@link _pageMembers}. @private */
+    _pageMemberStart = null;
+
+    /** @type {Uint32Array|null} - meshlets grouped by page. @private */
+    _pageMembers = null;
+
+    /** @type {Uint32Array|null} - one slot's block, assembled before upload. @private */
+    _recordBlock = null;
 
     /** @type {Uint32Array} - page -> pool slot (PAGE_NOT_RESIDENT when not resident). */
     residency = new Uint32Array(0);
@@ -271,9 +322,6 @@ class MeshletWorld {
 
     /** @type {Set<number>} - instance indices flagged as hovered. */
     _hovered = new Set();
-
-    /** @type {StorageBuffer|null} */
-    meshletDataBuffer = null;
 
     /** @type {MeshletCutData|null} */
     cut = null;
@@ -448,7 +496,9 @@ class MeshletWorld {
         this.residencyBuffer?.destroy();
         this.requestsBuffer?.destroy();
         this.dummyBits?.destroy();
-        this.meshletDataBuffer?.destroy();
+        this.recordPool?.destroy();
+        this.recordPool = null;
+        this._records = this._pageRefs = this._pageMemberStart = this._pageMembers = this._recordBlock = null;
         this.cut?.destroy();
         this.cells?.destroy();
         this.objectDataBuffer?.destroy();
@@ -466,7 +516,7 @@ class MeshletWorld {
     /**
      * Total geometry-side VRAM budget in bytes, or 0 for unbudgeted (size the page pool to hold
      * every page). This covers everything the meshlet pipeline allocates for geometry - the
-     * page pool, the world tables (meshletData, objectData), and the per-view working set
+     * page pool and its record pool, the world tables (cut tables, objectData), and the per-view working set
      * (claim/visibility bit planes, work items, records, draw indices) - not just the page pool,
      * which the demand-grown buffers can outgrow many times over when they have no ceiling.
      *
@@ -771,6 +821,12 @@ class MeshletWorld {
             'MeshletWorld: all resources must share one page size');
 
         const totals = this._countTotals(pending);
+        if (totals.totalPages > MAX_WORLD_PAGES || totals.maxPageMeshlets > MESHLET_REF_PAGE_MESHLETS) {
+            throw new Error(`MeshletWorld: a world holds at most ${MAX_WORLD_PAGES} pages of at most ${MESHLET_REF_PAGE_MESHLETS} meshlets (has ${totals.totalPages}, fullest ${totals.maxPageMeshlets}); split the scene across worlds.`);
+        }
+        this.pageRecords = totals.pageRecords;
+        this.recordSlotWords = this.pageRecords ? this.pageSizeBytes / 4 : totals.maxPageMeshlets * MESHLET_GPU_U32S;
+        this.recordBaseWords = this.pageRecords ? PAGE_HEADER_BYTES / 4 : 0;
         this.totalPages = totals.totalPages;
         this.rootPages = totals.rootPages;
         this.instanceCount = totals.totalInstances;
@@ -792,11 +848,11 @@ class MeshletWorld {
         const primitiveRows = new Uint32Array(totals.totalPrimitiveRows * OBJECT_DATA_U32S);
         const build = {
             materials: new MeshletMaterialTable(totals.totalMaterialRows),
-            // meshletData is not assembled on the CPU: a world of millions of meshlets would hold
-            // a GB-scale copy of records its resources already carry. Each primitive's records are
-            // copied, rebased and stamped only as the cut tables consume them (see _createTables),
-            // from what this keeps per global first meshlet.
-            /** @type {Map<number, { prim: MeshletPrimitive, pageBase: number, bucketBits: number }>} */
+            // The baked records are not assembled on the CPU: a world of millions of meshlets would
+            // hold a GB-scale copy of records its resources already carry. Each primitive's records
+            // are copied, rebased and stamped only as the cut tables consume them (see
+            // _createTables), from what this keeps per global first meshlet.
+            /** @type {Map<number, { prim: MeshletPrimitive, pageBase: number }>} */
             primRecords: new Map(),
             primitiveRows,
             primitiveRowsF: new Float32Array(primitiveRows.buffer),
@@ -864,7 +920,9 @@ class MeshletWorld {
             anyTextures: false,
             uvChannels: 0,
             anyTangents: false,
-            anyColors: false
+            anyColors: false,
+            maxPageMeshlets: 1,
+            pageRecords: true
         };
         const rootPages = new Set();
         const scanned = new Set();
@@ -877,6 +935,12 @@ class MeshletWorld {
             const pageBase = totals.totalPages;
             totals.totalPages += manifest.pageCount;
             totals.totalMeshlets += resource.totalMeshlets;
+            const pageTable = manifest.pageTable;
+            for (let p = 0; p < manifest.pageCount; p++) {
+                const row = p * PAGE_TABLE_FIELDS;
+                totals.maxPageMeshlets = Math.max(totals.maxPageMeshlets, pageTable[row + PAGE_TABLE.MESHLET_COUNT]);
+                if (!(pageTable[row + PAGE_TABLE.FLAGS] & PAGE_FLAG_RECORDS)) totals.pageRecords = false;
+            }
             totals.totalPrimitiveRows += resource.primitives.length;
             totals.totalInstances += list.count * repeat;
             totals.anyLightmaps ||= !!list.lightmaps?.some(lightmap => !!lightmap);
@@ -925,7 +989,7 @@ class MeshletWorld {
             indexBudgetFraction: this.indexBudgetFraction,
             cameraViews: this.budgetCameraViews,
             shadowViews: this.budgetShadowViews,
-            pageSizeBytes: this.pageSizeBytes
+            pageSizeBytes: this.pageSizeBytes + this._recordPoolSlotBytes
         }, {
             totalPages: totals.totalPages,
             totalMeshlets: totals.totalMeshlets,
@@ -966,7 +1030,8 @@ class MeshletWorld {
         const pageSize = this.pageSizeBytes;
         let limit = totalPages;
         if (this.streamed && this.pagePoolBytes > 0) {
-            limit = Math.min(Math.max(Math.floor(this.pagePoolBytes / pageSize), 1), totalPages);
+            // a slot costs its page and, without page records, its block of the record pool
+            limit = Math.min(Math.max(Math.floor(this.pagePoolBytes / (pageSize + this._recordPoolSlotBytes)), 1), totalPages);
         }
         const maxSlots = this.maxPoolSlots();
         if (limit > maxSlots) {
@@ -1109,10 +1174,10 @@ class MeshletWorld {
             // meshlet flags themselves.
             const bucket = baked ? materials.bucket(materialBase + materialRow) : bucketOfMeshletFlags(prim._firstFlags);
 
-            // the bucket is stamped onto every meshlet as its records are copied; the worst-case
-            // index count per bucket is totalled once per primitive here, so the per-instance
-            // loop below just adds these up
-            build.primRecords.set(primFirst, { prim, pageBase: build.pageBase, bucketBits: meshletFlagsOfBucket(bucket) });
+            // the bucket rides in the instance flags (OBJECT_BUCKET_SHIFT); the worst-case index
+            // count per bucket is totalled once per primitive here, so the per-instance loop
+            // below just adds these up
+            build.primRecords.set(primFirst, { prim, pageBase: build.pageBase });
             const primCorners = [0, 0, 0];
             primCorners[bucket] = prim._indexCount;
             primBucketCorners.push(primCorners);
@@ -1298,47 +1363,30 @@ class MeshletWorld {
 
         this.cells = new MeshletCells(device, totalInstances, (instance, out, offset) => this._instanceSphere(instance, out, offset));
 
-        const recordBytes = MESHLET_DATA_U32S * 4;
-        const meshletDataBuffer = this.meshletDataBuffer = new StorageBuffer(device, Math.max(totalMeshlets * recordBytes, 16), BUFFERUSAGE_COPY_DST);
-        // One primitive's records at a time: a copy of the resource's (which stay untouched for
-        // later rebuilds) with page indices rebased and the draw bucket stamped, handed to the
-        // cut tables to complete, then uploaded to their place. Only primitives some instance
-        // uses are visited. Consecutive primitives - mostly visited in meshlet order - are copied
-        // straight into a staging array and go up in one write; a primitive larger than that
-        // goes through one scratch array reused for every such primitive. A fresh copy per
-        // primitive would allocate as much again as the whole world's records. (Writing into a
-        // buffer created mapped was measured slower: Chrome's mapping is slow to write and to
-        // allocate at this size.)
-        const staging = new Uint32Array(Math.min(totalMeshlets, RECORD_UPLOAD_BATCH) * MESHLET_DATA_U32S);
-        let stagedFirst = 0;
-        let stagedCount = 0;
+        // Meshlet records are not resident per meshlet on the GPU: the cut tables carry what the
+        // traversal reads, and each resident page's records sit in its page-pool slot - in the
+        // page itself when it carries them (pageRecords), else in the record pool, written as
+        // pages install from every placed meshlet's packed record the CPU keeps. One
+        // primitive's baked records at a time go through one scratch copy with rebased pages,
+        // which the cut tables read and, without page records, are packed into place.
+        const W = MESHLET_GPU_U32S;
+        const pageRecords = this.pageRecords;
+        const records = this._records = pageRecords ? null : new Uint32Array(totalMeshlets * W);
+        const pageRefs = this._pageRefs = pageRecords ? null : new Uint32Array(totalMeshlets).fill(NO_PAGE_REF);
         let scratch = null;
-        const flush = () => {
-            if (stagedCount) meshletDataBuffer.write(stagedFirst * recordBytes, staging, 0, stagedCount * MESHLET_DATA_U32S);
-            stagedCount = 0;
-        };
         const recordsOf = {
             count: totalMeshlets,
             get: (first) => {
-                const { prim, pageBase, bucketBits } = primRecords.get(first);
+                const { prim, pageBase } = primRecords.get(first);
                 Debug.assert(prim.meshletData, 'MeshletWorld: building with released meshlet records - restore them first');
                 const count = prim.meshletCount;
-                let records;
-                if (count > RECORD_UPLOAD_BATCH) {
-                    if (!scratch || scratch.length < count * MESHLET_DATA_U32S) scratch = new Uint32Array(count * MESHLET_DATA_U32S);
-                    records = scratch.subarray(0, count * MESHLET_DATA_U32S);
-                } else {
-                    if (stagedCount && (first !== stagedFirst + stagedCount || stagedCount + count > RECORD_UPLOAD_BATCH)) flush();
-                    if (!stagedCount) stagedFirst = first;
-                    records = staging.subarray(stagedCount * MESHLET_DATA_U32S, (stagedCount + count) * MESHLET_DATA_U32S);
-                }
-                records.set(prim.meshletData);
+                if (!scratch || scratch.length < count * MESHLET_DATA_U32S) scratch = new Uint32Array(count * MESHLET_DATA_U32S);
+                const source = scratch.subarray(0, count * MESHLET_DATA_U32S);
+                source.set(prim.meshletData);
                 for (let m = 0; m < count; m++) {
-                    const row = m * MESHLET_DATA_U32S;
-                    records[row + MESHLET_DATA.PAGE] += pageBase;
-                    records[row + MESHLET_DATA.FLAGS] = (records[row + MESHLET_DATA.FLAGS] & ~(MESHLET_FLAG_ALPHA_MASKED | MESHLET_FLAG_TWO_SIDED)) | bucketBits;
+                    source[m * MESHLET_DATA_U32S + MESHLET_DATA.PAGE] += pageBase;
                 }
-                return records;
+                return source;
             },
             // The cut tables come from the primitive's own records, whose pages are still local:
             // one built when the resource was prepared or loaded from the byte cache, when it
@@ -1354,15 +1402,15 @@ class MeshletWorld {
                 }
                 return { table, pageBase };
             },
-            // the records are already in place: in the staging array, or in the scratch array,
-            // which goes up now as the next large primitive reuses it
-            done: (first, records) => {
-                const count = records.length / MESHLET_DATA_U32S;
-                if (count > RECORD_UPLOAD_BATCH) {
-                    meshletDataBuffer.write(first * recordBytes, records);
-                    return;
+            done: (first, source) => {
+                if (pageRecords) return;
+                const count = source.length / MESHLET_DATA_U32S;
+                packMeshletRecords(source, records.subarray(first * W, (first + count) * W), count);
+                for (let m = 0; m < count; m++) {
+                    const row = m * MESHLET_DATA_U32S;
+                    pageRefs[first + m] = source[row + MESHLET_DATA.PAGE] * MESHLET_REF_PAGE_MESHLETS +
+                        (source[row + MESHLET_DATA.UV_CHANNEL_MASK] >>> MESHLET_PAGE_SLOT_SHIFT);
                 }
-                stagedCount += count;
             }
         };
         const primitiveWord = (instance, word) => primitiveRows[instancePrimitive[instance] * OBJECT_DATA_U32S + word];
@@ -1371,7 +1419,26 @@ class MeshletWorld {
             first: instance => primitiveWord(instance, PRIMITIVE_DATA.FIRST_MESHLET),
             meshletCount: instance => primitiveWord(instance, PRIMITIVE_DATA.MESHLET_COUNT)
         });
-        flush();
+
+        if (!pageRecords) {
+            // meshlets grouped by page, for writePageRecords
+            const memberStart = this._pageMemberStart = new Uint32Array(totalPages + 1);
+            for (let m = 0; m < totalMeshlets; m++) {
+                if (pageRefs[m] !== NO_PAGE_REF) memberStart[(pageRefs[m] >>> MESHLET_REF_SLOT_SHIFT) + 1]++;
+            }
+            for (let p = 0; p < totalPages; p++) memberStart[p + 1] += memberStart[p];
+            const members = this._pageMembers = new Uint32Array(memberStart[totalPages]);
+            const cursor = memberStart.slice(0, totalPages);
+            for (let m = 0; m < totalMeshlets; m++) {
+                if (pageRefs[m] !== NO_PAGE_REF) members[cursor[pageRefs[m] >>> MESHLET_REF_SLOT_SHIFT]++] = m;
+            }
+            this._recordBlock = new Uint32Array(this.recordSlotWords);
+            this.recordPool = new StorageBuffer(device, Math.max(this.poolSlots * this.recordSlotWords * 4, 16), BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);
+            // pages already in the pool: a resident world's, or those a carried pool keeps
+            for (let p = 0; p < totalPages; p++) {
+                if (this.residency[p] !== PAGE_NOT_RESIDENT) this.writePageRecords(p, this.residency[p]);
+            }
+        }
 
         this.objectDataBuffer = new StorageBuffer(device, Math.max((totalInstances + totals.totalPrimitiveRows) * OBJECT_DATA_U32S * 4, 16), BUFFERUSAGE_COPY_DST);
         this._writeObjectRows(0, totalInstances);
@@ -1448,6 +1515,54 @@ class MeshletWorld {
     }
 
     /**
+     * The buffer shaders read meshlet records from by meshlet ref (MESHLET_REF_SLOT_SHIFT): the
+     * page pool when the pages carry them, else the record pool. Either way only resident pages'
+     * records take GPU memory.
+     *
+     * @type {StorageBuffer|null}
+     */
+    get recordBuffer() {
+        return this.pageRecords ? this.pagePool : this.recordPool;
+    }
+
+    /**
+     * Bytes a page-pool slot costs beyond its page: its block of the record pool.
+     *
+     * @type {number}
+     * @private
+     */
+    get _recordPoolSlotBytes() {
+        return this.pageRecords ? 0 : this.recordSlotWords * 4;
+    }
+
+    /**
+     * Writes a page's meshlet records into a record pool slot, each at its index in the page.
+     * Call when the page is installed in that slot of the page pool.
+     *
+     * @param {number} page - World page index.
+     * @param {number} slot - Its pool slot.
+     */
+    writePageRecords(page, slot) {
+        const start = this._pageMemberStart;
+        if (!start) return;
+        const W = MESHLET_GPU_U32S;
+        const records = this._records;
+        const refs = this._pageRefs;
+        const members = this._pageMembers;
+        const block = this._recordBlock;
+        let used = 0;
+        for (let i = start[page]; i < start[page + 1]; i++) {
+            const m = members[i];
+            const local = refs[m] & (MESHLET_REF_PAGE_MESHLETS - 1);
+            const src = m * W;
+            const dst = local * W;
+            for (let w = 0; w < W; w++) block[dst + w] = records[src + w];
+            if (local >= used) used = local + 1;
+        }
+        if (used) this.recordPool.write(slot * this.recordSlotWords * 4, block, 0, used * W);
+    }
+
+    /**
      * Grows the streamed page pool toward {@link poolSlotLimit}: a larger buffer replaces it with
      * the resident pages copied across at their slots, and the world's bucket materials rebind
      * it. Other holders (each view's index write) rebind when {@link pagePoolVersion} changes.
@@ -1477,10 +1592,21 @@ class MeshletWorld {
         wgpu.queue.submit([encoder.finish()]);
         old.destroy();
         this.pagePool = pool;
+        // a record pool keeps a block per slot: it grows alongside, records copied across
+        const oldRecords = this.recordPool;
+        if (oldRecords) {
+            const recordPool = this.recordPool = new StorageBuffer(device, slots * this.recordSlotWords * 4, BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);
+            const recordEncoder = wgpu.createCommandEncoder();
+            recordEncoder.copyBufferToBuffer(oldRecords.impl.buffer, 0, recordPool.impl.buffer, 0, Math.min(oldRecords.byteSize, recordPool.byteSize));
+            wgpu.queue.submit([recordEncoder.finish()]);
+            oldRecords.destroy();
+        }
         this.poolSlots = slots;
         this.pagePoolVersion++;
-        for (const material of this._litMaterials ?? []) material.setParameter('pagePool', pool);
-        for (const material of this._debugMaterials ?? []) material.setParameter('pagePool', pool);
+        for (const material of [...(this._litMaterials ?? []), ...(this._debugMaterials ?? [])]) {
+            material.setParameter('pagePool', pool);
+            material.setParameter('meshletRecordPool', this.recordBuffer);
+        }
         return slots;
     }
 
@@ -1493,10 +1619,11 @@ class MeshletWorld {
      * @private
      */
     _bindWorldParams(material) {
-        material.setParameter('meshletData', this.meshletDataBuffer);
+        material.setParameter('meshletRecordPool', this.recordBuffer);
+        material.setParameter('recordSlotWords', this.recordSlotWords);
+        material.setParameter('recordBaseWords', this.recordBaseWords);
         material.setParameter('objectData', this.objectDataBuffer);
         material.setParameter('pagePool', this.pagePool);
-        material.setParameter('residency', this.residencyBuffer);
         material.setParameter('materialTable', this.materialTableBuffer);
         if (this.lightmapBuffer) material.setParameter('meshletLightmaps', this.lightmapBuffer);
         material.setParameter('pageSizeWords', this.pageSizeBytes / 4);

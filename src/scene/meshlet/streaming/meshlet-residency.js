@@ -684,6 +684,7 @@ class MeshletResidency {
             return;
         }
         world.pagePool.write(slot * world.pageSizeBytes, pageWords);
+        world.writePageRecords?.(globalPage, slot);
         world.residency[globalPage] = slot;
         world.contentVersion++;
         this.slotPage[slot] = globalPage;

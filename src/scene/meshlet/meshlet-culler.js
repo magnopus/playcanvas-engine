@@ -304,7 +304,6 @@ class MeshletCuller {
             compute.setParameter('recordCapacity', view.recordCapacity);
             bindCapacities(compute, view);
             compute.setParameter('cutGroups', world.cut.groups);
-            compute.setParameter('meshletData', world.meshletDataBuffer);
             compute.setParameter('objectData', world.objectDataBuffer);
             compute.setParameter('cullParams[0]', this.cullParams);
             compute.setParameter('residency', world.residencyBuffer);
@@ -380,9 +379,8 @@ class MeshletCuller {
         this.cutEmit.setParameter('recordCapacity', view.recordCapacity);
         this.cutEmit.setParameter('cutGroups', world.cut.groups);
         this.cutEmit.setParameter('objectData', world.objectDataBuffer);
-        this.cutEmit.setParameter('meshletData', world.meshletDataBuffer);
         this.cutEmit.setParameter('claimBits', view.claimBitsBuffer);
-        this.cutEmit.setParameter('selectionTopology', world.cut.selectionTopology);
+        this.cutEmit.setParameter('residency', world.residencyBuffer);
         this.cutEmit.setParameter('counters', view.countersBuffer);
         this.cutEmit.setParameter('selectedMeshlets', view.selectedMeshletsBuffer);
         this.cutEmitArgs = makeCompute('dispatchArgs');
@@ -414,7 +412,8 @@ class MeshletCuller {
             meshletCull.setParameter('recordCapacity', view.recordCapacity);
             bindCapacities(meshletCull, view);
             meshletCull.setParameter('objectData', world.objectDataBuffer);
-            meshletCull.setParameter('meshletData', world.meshletDataBuffer);
+            meshletCull.setParameter('recordSlotWords', world.recordSlotWords);
+            meshletCull.setParameter('recordBaseWords', world.recordBaseWords);
             meshletCull.setParameter('cullParams[0]', this.cullParams);
             meshletCull.setParameter('selectedMeshlets', view.selectedMeshletsBuffer);
             meshletCull.setParameter('counters', view.countersBuffer);
@@ -435,8 +434,8 @@ class MeshletCuller {
             indexWrite.setParameter('recordCapacity', view.recordCapacity);
             indexWrite.setParameter('pageSizeWords', world.pageSizeBytes / 4);
             indexWrite.setParameter('objectData', world.objectDataBuffer);
-            indexWrite.setParameter('meshletData', world.meshletDataBuffer);
-            indexWrite.setParameter('residency', world.residencyBuffer);
+            indexWrite.setParameter('recordSlotWords', world.recordSlotWords);
+            indexWrite.setParameter('recordBaseWords', world.recordBaseWords);
             indexWrite.setParameter('counters', view.countersBuffer);
             indexWrite.setParameter('records', view.recordsBuffer);
             indexWrite.setParameter('drawIndices', view.indexBuffer);
@@ -565,15 +564,20 @@ class MeshletCuller {
     }
 
     /**
-     * Binds the world's page pool to the index writes; again whenever the pool grows (it is then
-     * a new buffer, see {@link MeshletWorld#growPagePool}).
+     * Binds the world's page pool and record buffer to the cull and index writes; again whenever
+     * they grow (each is then a new buffer, see {@link MeshletWorld#growPagePool}).
      *
      * @private
      */
     _bindPagePool() {
         const world = this.world;
-        this.indexWrite.setParameter('pagePool', world.pagePool);
-        this.indexWritePhase2.setParameter('pagePool', world.pagePool);
+        const records = world.recordBuffer;
+        for (const compute of [this.indexWrite, this.indexWritePhase2]) {
+            compute.setParameter('pagePool', world.pagePool);
+            compute.setParameter('meshletRecordPool', records);
+        }
+        this.meshletCull.setParameter('meshletRecordPool', records);
+        this.meshletCullPhase2.setParameter('meshletRecordPool', records);
         this._pagePoolVersion = world.pagePoolVersion;
     }
 

@@ -5,9 +5,9 @@ import {
     OBJECT_FLAG_HOVERED, OBJECT_FLAG_OUTLINED
 } from '../constants.js';
 import {
-    meshletDataWGSL, meshletDecodeDrawIndexWGSL, meshletDecodeOct16WGSL, meshletDecodeTangentWGSL, meshletFetchVertexWGSL,
-    meshletMaterialTableWGSL, meshletNormalMatrixWGSL, meshletObjectDataWGSL, meshletPageLayoutWGSL, meshletRecordsWGSL,
-    meshletStructsWGSL, meshletTexResidencyWGSL
+    meshletDecodeDrawIndexWGSL, meshletDecodeOct16WGSL, meshletDecodeTangentWGSL, meshletFetchVertexWGSL,
+    meshletMaterialTableWGSL, meshletNormalMatrixWGSL, meshletObjectDataWGSL, meshletPageLayoutWGSL, meshletRecordPoolWGSL,
+    meshletRecordsWGSL, meshletStructsWGSL, meshletTexResidencyWGSL
 } from './meshlet-page-wgsl.js';
 
 // Unreal's HQ lightmap encoding, which the EPIC lightmaps use: luminance is stored as
@@ -81,11 +81,10 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
         uniform matrix_viewProjection: mat4x4f;
         uniform pageSizeWords: u32;
 
-        ${meshletDataWGSL}
+        ${meshletRecordPoolWGSL}
         ${meshletObjectDataWGSL}
         ${meshletRecordsWGSL('read')}
         var<storage, read> pagePool : array<u32>;
-        var<storage, read> residency : array<u32>;
 
         var<private> dMeshletModelMatrix: mat4x4f;
 
@@ -173,7 +172,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
         // it can only sit behind. The orthographic clip-depth gradient is the light axis.
         let meshletDepthAxis = vec3f(uniform.matrix_viewProjection[0][2], uniform.matrix_viewProjection[1][2], uniform.matrix_viewProjection[2][2]);
         let meshletAwayFromLight = normalize(meshletDepthAxis);
-        let meshletLodError = meshletData[meshletIndex].clusterError * objectData[meshletInstance].maxScale;
+        let meshletLodError = meshletClusterError(meshletFetched.mref) * objectData[meshletInstance].maxScale;
         dMeshletModelMatrix[3] = dMeshletModelMatrix[3] + vec4f(meshletAwayFromLight * meshletLodError, 0.0);
         #endif
         #endif
