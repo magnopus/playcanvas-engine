@@ -50,9 +50,9 @@ class MemFile {
 
     locked = false;
 
-    async createSyncAccessHandle() {
-        if (this.locked) throw Object.assign(new Error('locked'), { name: 'NoModificationAllowedError' });
-        return new MemSyncHandle(this);
+    createSyncAccessHandle() {
+        if (this.locked) return Promise.reject(Object.assign(new Error('locked'), { name: 'NoModificationAllowedError' }));
+        return Promise.resolve(new MemSyncHandle(this));
     }
 }
 
@@ -61,29 +61,29 @@ class MemDir {
 
     children = new Map();
 
-    async getDirectoryHandle(name, { create = false } = {}) {
-        let child = this.children.get(name);
-        if (!child) {
-            if (!create) throw Object.assign(new Error(name), { name: 'NotFoundError' });
-            this.children.set(name, child = new MemDir());
-        }
-        return child;
+    getDirectoryHandle(name, { create = false } = {}) {
+        return this._child(name, create, MemDir);
     }
 
-    async getFileHandle(name, { create = false } = {}) {
-        let child = this.children.get(name);
-        if (!child) {
-            if (!create) throw Object.assign(new Error(name), { name: 'NotFoundError' });
-            this.children.set(name, child = new MemFile());
-        }
-        return child;
+    getFileHandle(name, { create = false } = {}) {
+        return this._child(name, create, MemFile);
     }
 
-    async removeEntry(name) {
+    _child(name, create, Kind) {
+        let child = this.children.get(name);
+        if (!child) {
+            if (!create) return Promise.reject(Object.assign(new Error(name), { name: 'NotFoundError' }));
+            this.children.set(name, child = new Kind());
+        }
+        return Promise.resolve(child);
+    }
+
+    removeEntry(name) {
         this.children.delete(name);
+        return Promise.resolve();
     }
 
-    async* entries() {
+    async *entries() {
         for (const entry of [...this.children]) yield entry;
     }
 }
@@ -104,7 +104,7 @@ describe('OpfsPackWorker', function () {
         savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
         savedFileHandle = Object.getOwnPropertyDescriptor(globalThis, 'FileSystemFileHandle');
         Object.defineProperty(globalThis, 'navigator', {
-            value: { storage: { getDirectory: async () => root } },
+            value: { storage: { getDirectory: () => Promise.resolve(root) } },
             configurable: true
         });
         // the worker checks for synchronous access handle support on this prototype
@@ -226,34 +226,30 @@ describe('OpfsPackWorker', function () {
 
     it('starts a new pack when one is full, and compacts the oldest once enough is dead', async function () {
         const { call } = await open(1024, 0);
-        for (let i = 0; i < 6; i++) {
-            await call({ op: 'write', name: `v${i}`, data: bytes(300, i) });
-        }
+        // the worker runs operations in the order they arrive
+        await Promise.all([0, 1, 2, 3, 4, 5].map(i => call({ op: 'write', name: `v${i}`, data: bytes(300, i) })));
         expect(packFiles().length).to.be.greaterThan(1);
         // replace most of them: the first packs become mostly dead
-        for (let i = 0; i < 5; i++) {
-            await call({ op: 'write', name: `v${i}`, data: bytes(300, 10 + i) });
-        }
+        await Promise.all([0, 1, 2, 3, 4].map(i => call({ op: 'write', name: `v${i}`, data: bytes(300, 10 + i) })));
         await settle();
         await call({ op: 'list' });
         expect(packFiles()).to.not.include('pack-0.dat');
-        for (let i = 0; i < 6; i++) {
+        const values = await Promise.all([0, 1, 2, 3, 4, 5].map(i => call({ op: 'read', name: `v${i}` })));
+        values.forEach((value, i) => {
             const expected = i < 5 ? bytes(300, 10 + i) : bytes(300, i);
-            expect(new Uint8Array(await call({ op: 'read', name: `v${i}` }))).to.deep.equal(expected);
-        }
+            expect(new Uint8Array(value)).to.deep.equal(expected);
+        });
     });
 
     it('does not resurrect a removed value when the pack holding its tombstone is compacted', async function () {
-        let { call } = await open(512, 0);
-        await call({ op: 'write', name: 'gone', data: bytes(200, 1) });
-        await call({ op: 'remove', name: 'gone' });
-        for (let i = 0; i < 8; i++) {
-            await call({ op: 'write', name: 'churn', data: bytes(200, i) });
-        }
+        const first = await open(512, 0);
+        await first.call({ op: 'write', name: 'gone', data: bytes(200, 1) });
+        await first.call({ op: 'remove', name: 'gone' });
+        await Promise.all([0, 1, 2, 3, 4, 5, 6, 7].map(i => first.call({ op: 'write', name: 'churn', data: bytes(200, i) })));
         await settle();
-        await call({ op: 'list' });
+        await first.call({ op: 'list' });
         closePage();
-        ({ call } = await open(512, 0));
+        const { call } = await open(512, 0);
         expect(await call({ op: 'read', name: 'gone' })).to.equal(null);
         expect(new Uint8Array(await call({ op: 'read', name: 'churn' }))).to.deep.equal(bytes(200, 7));
     });

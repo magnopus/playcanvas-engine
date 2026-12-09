@@ -6,6 +6,12 @@ import {
     CULL_FLAG_NO_TEXEL_RATE, CULL_PARAMS, MESHLET_BUCKET_COUNT, MESHLET_CELL_CULL_WORKGROUP, MESHLET_COUNTER,
     MESHLET_COUNTER_CLEAR_U32S, MESHLET_COUNTER_U32S, MESHLET_DISPATCH_WIDTH, MESHLET_LIST_WORKGROUP, MESHLET_ROOT_BANDS, MESHLET_ROOT_BAND_MAX_PIXELS, MESHLET_ROOT_BAND_OCTAVES, MESHLET_STRIDED_GROUPS, claimPersistBase
 } from '../../../src/scene/meshlet/constants.js';
+import { FramePassMeshletCompute } from '../../../src/scene/meshlet/frame-pass-meshlet-compute.js';
+import { MeshletCullShaders } from '../../../src/scene/meshlet/meshlet-cull-shaders.js';
+import { MeshletCuller } from '../../../src/scene/meshlet/meshlet-culler.js';
+import { MeshletHzb } from '../../../src/scene/meshlet/meshlet-hzb.js';
+import { createApp } from '../../app.mjs';
+import { jsdomSetup, jsdomTeardown } from '../../jsdom.mjs';
 
 /**
  * @param {import('../../../src/platform/graphics/compute.js').Compute} compute - A compute.
@@ -13,12 +19,6 @@ import {
  * pass sized on the GPU is (see MESHLET_STRIDED_GROUPS).
  */
 const strided = compute => compute.indirectSlotIndex === -1 && compute.countX === MESHLET_STRIDED_GROUPS;
-import { FramePassMeshletCompute } from '../../../src/scene/meshlet/frame-pass-meshlet-compute.js';
-import { MeshletCullShaders } from '../../../src/scene/meshlet/meshlet-cull-shaders.js';
-import { MeshletCuller } from '../../../src/scene/meshlet/meshlet-culler.js';
-import { MeshletHzb } from '../../../src/scene/meshlet/meshlet-hzb.js';
-import { createApp } from '../../app.mjs';
-import { jsdomSetup, jsdomTeardown } from '../../jsdom.mjs';
 
 // The culler runs on the null device dressed up as compute-capable: Compute instances keep their
 // parameters and dispatch sizes but never execute, and the device methods the culler needs for

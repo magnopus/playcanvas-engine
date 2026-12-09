@@ -127,12 +127,17 @@ function OpfsPackWorker(scope, packBytes, compactMinDead = 256 * 1024 * 1024) {
         }
     };
 
-    const append = async (name, data, flags) => {
-        const nameBytes = encoder.encode(name);
+    // whether the newest pack has room for a record, or is empty: a record larger than a pack
+    // starts one of its own
+    const fitsNewest = (recordBytes) => {
+        const pack = packs[packs.length - 1];
+        return pack.size === 0 || pack.size + recordBytes <= packBytes;
+    };
+
+    // appends a record to the newest pack, which the caller has made room in
+    const write = (nameBytes, data, flags) => {
+        const pack = packs[packs.length - 1];
         const length = data ? data.byteLength : 0;
-        const recordBytes = HEADER + nameBytes.length + length;
-        let pack = packs[packs.length - 1];
-        if (pack.size > 0 && pack.size + recordBytes > packBytes) pack = await openPack(pack.n + 1);
         const head = new Uint8Array(HEADER + nameBytes.length);
         const view = new DataView(head.buffer);
         view.setUint32(0, MAGIC, true);
@@ -149,40 +154,50 @@ function OpfsPackWorker(scope, packBytes, compactMinDead = 256 * 1024 * 1024) {
             pack.handle.truncate(at);
             throw err;
         }
-        pack.size = at + recordBytes;
+        pack.size = at + head.byteLength + length;
         return { pack, offset: at + head.byteLength, length };
     };
 
+    const append = async (name, data, flags) => {
+        const nameBytes = encoder.encode(name);
+        const recordBytes = HEADER + nameBytes.length + (data ? data.byteLength : 0);
+        if (!fitsNewest(recordBytes)) await openPack(packs[packs.length - 1].n + 1);
+        return write(nameBytes, data, flags);
+    };
+
+    // moves up to COMPACT_STEP_BYTES of the oldest pack's live values to the newest pack, and
+    // deletes the oldest pack once it holds none; resolves to whether there is more to do
     const compactStep = async () => {
+        if (packs.length < 2) return false;
         const oldest = packs[0];
-        if (packs.length < 2) {
-            compacting = false;
-            return;
-        }
         let moved = 0;
+        let full = false;
         for (const name of oldest.names) {
             const entry = entries.get(name);
+            const nameBytes = encoder.encode(name);
+            if (!fitsNewest(HEADER + nameBytes.length + entry.length)) {
+                full = true;
+                break;
+            }
             const data = new Uint8Array(entry.length);
             if (!readFully(oldest.handle, data, entry.offset)) {
                 forget(name);
                 continue;
             }
-            const written = await append(name, data, 0);
+            const written = write(nameBytes, data, 0);
             remember(name, written.pack, written.offset, written.length);
             moved += entry.length;
-            if (moved >= COMPACT_STEP_BYTES) {
-                // let queued operations run before the next step
-                setTimeout(() => serial(compactStep).catch(() => {
-                    compacting = false;
-                }), 0);
-                return;
-            }
+            // let queued operations run before the next step
+            if (moved >= COMPACT_STEP_BYTES) return true;
+        }
+        if (full) {
+            await openPack(packs[packs.length - 1].n + 1);
+            return true;
         }
         packs.shift();
         oldest.handle.close();
         await dir.removeEntry(oldest.file).catch(() => {});
-        compacting = false;
-        maybeCompact();
+        return false;
     };
 
     const maybeCompact = () => {
@@ -196,9 +211,17 @@ function OpfsPackWorker(scope, packBytes, compactMinDead = 256 * 1024 * 1024) {
         const dead = total - live;
         if (dead < Math.max(compactMinDead, total * 0.25)) return;
         compacting = true;
-        setTimeout(() => serial(compactStep).catch(() => {
+        const step = () => serial(compactStep).then((more) => {
+            if (more) {
+                setTimeout(step, 0);
+                return;
+            }
             compacting = false;
-        }), 0);
+            maybeCompact();
+        }).catch(() => {
+            compacting = false;
+        });
+        setTimeout(step, 0);
     };
 
     // deletes the given entries a few at a time, outside the operation chain: none is a pack
