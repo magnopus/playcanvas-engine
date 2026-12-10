@@ -692,6 +692,25 @@ class ShadowRenderer {
         return needsShadowRendering(light);
     }
 
+    /**
+     * Whether a directional light's cascade renders this frame for a camera: it must be in the
+     * cascade mask of the shadow pass, and when the light has a cascade update schedule, the
+     * schedule must have decided (during cull) to refresh it.
+     *
+     * @param {Light} light - The directional light.
+     * @param {Camera} camera - The camera.
+     * @param {number} face - The cascade index.
+     * @param {number} cascadeMask - Bit mask of cascades the shadow pass renders.
+     * @returns {boolean} True when the cascade renders.
+     * @ignore
+     */
+    isCascadeRendering(light, camera, face, cascadeMask) {
+        if (!(cascadeMask & (1 << face))) {
+            return false;
+        }
+        return !light.cascadeUpdateIntervals || light.getRenderData(camera, face).cascadeRefresh;
+    }
+
     getLightRenderData(light, camera, face) {
         // directional shadows are per camera, so get appropriate render data
         return light.getRenderData(light._type === LIGHTTYPE_DIRECTIONAL ? camera : null, face);

@@ -133,8 +133,7 @@ class RenderPassTAA extends RenderPassShaderQuad {
         this.historySizeId = scope.resolve('historySize');
         this.historySize = new Float32Array(2);
         this.historyTextureId = scope.resolve('historyTexture');
-        this.viewProjPrevId = scope.resolve('matrix_viewProjectionPrevious');
-        this.viewProjInvId = scope.resolve('matrix_viewProjectionInverse');
+        this.reprojectionId = scope.resolve('matrix_reprojection');
         this.jittersId = scope.resolve('jitters');
         this.cameraParams = new Float32Array(4);
         this.cameraParamsId = scope.resolve('camera_params');
@@ -229,8 +228,7 @@ class RenderPassTAA extends RenderPassShaderQuad {
         this.historySizeId.setValue(this.historySize);
 
         const camera = this.cameraComponent.camera;
-        this.viewProjPrevId.setValue(camera._viewProjPrevious.data);
-        this.viewProjInvId.setValue(camera._viewProjInverse.data);
+        this.reprojectionId.setValue(camera._reprojection.data);
         this.jittersId.setValue(camera._jitters);
 
         this.cameraParamsId.setValue(camera.fillShaderParams(this.cameraParams));

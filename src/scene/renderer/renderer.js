@@ -53,6 +53,7 @@ import { MAX_CLIP_PLANES } from '../clip-planes.js';
  * @import { Scene } from '../scene.js'
  * @import { Shader } from '../../platform/graphics/shader.js'
  * @import { GSplatDirector } from '../gsplat-unified/gsplat-director.js'
+ * @import { MeshletDirectorGroup } from '../meshlet/meshlet-director-group.js'
  */
 
 let _skinUpdateIndex = 0;
@@ -344,6 +345,13 @@ class Renderer {
      * @type {GSplatDirector|null}
      */
     gsplatDirector = null;
+
+    /**
+     * The meshlet director group driving GPU-driven meshlet rendering, if any.
+     *
+     * @type {MeshletDirectorGroup|null}
+     */
+    meshletDirector = null;
 
     /**
      * Create a new instance.
@@ -1450,6 +1458,18 @@ class Renderer {
         // #if _PROFILER
         scene._stats.meshInstances = totalMeshInstances;
         // #endif
+
+        // meshlet mesh instances live outside the layer system (GPU-driven culling), but their
+        // materials are engine-lit and must react to scene shader invalidation (envAtlas,
+        // lighting settings) like any other
+        if (updateShaders) {
+            const meshletMIs = this.meshletDirector?.allMeshInstances;
+            if (meshletMIs) {
+                for (let i = 0; i < meshletMIs.length; i++) {
+                    _tempMeshInstances.push(meshletMIs[i]);
+                }
+            }
+        }
 
         // update shaders if needed
         if (updateShaders) {

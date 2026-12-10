@@ -249,7 +249,7 @@ describe('GlbParser', function () {
             };
 
             return new Promise((resolve, reject) => {
-                GlbParser.parse('textures.gltf', '', data, app.graphicsDevice, app.assets, options, [], (err, result) => {
+                GlbParser.parse('textures.gltf', '', '', data, app.graphicsDevice, app.assets, options, [], (err, result) => {
                     if (err) reject(err);
                     else resolve({ result, imageAsset });
                 });
