@@ -211,6 +211,21 @@ class MeshletShadowRenderer {
     }
 
     /**
+     * Drops entries whose light left the composition. The budget reads shadow views before
+     * {@link MeshletShadowRenderer#syncLights} runs, and a destroyed light's render data is gone.
+     */
+    pruneRemovedLights() {
+        const lights = this.director.renderer?.lights;
+        if (!lights || !this.entries.size) return;
+        this.entries.forEach((entry, light) => {
+            if (!lights.includes(light)) {
+                this._destroyEntry(entry);
+                this.entries.delete(light);
+            }
+        });
+    }
+
+    /**
      * Pre-cull reconciliation: one entry per shadow-casting directional light in the composition,
      * with `light.numCascades` views. Must run after `culler.updateLightVisibility` (which fills
      * `cameraDirShadowLights`) and before `cullComposition` (which reads `layer.shadowCasters`).

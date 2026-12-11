@@ -695,6 +695,7 @@ class MeshletDirector {
         // index starvation feeds the same controller as page pressure: both say the cut is
         // too fine for the memory it has, and the answer to both is to coarsen it
         const budget = this.budget;
+        this.shadowRenderer?.pruneRemovedLights();
         const shadowViews = this.shadowRenderer?.views ?? null;
         const indexRatio = budget.distributeIndexBudget(this.world.indexCeiling, this.views, shadowViews, this.shadowIndicesPerTexel);
         budget.update(this.residency, indexRatio);
