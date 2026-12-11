@@ -279,6 +279,14 @@ describe('buildMeshletLitChunks', function () {
         expect(noTangents.normalMapPS).not.to.include('vMeshletTangentW');
     });
 
+    it('leaves the back-face flip to handleTwoSidedLighting, which runs before the frontend', function () {
+        for (const tangents of [true, false]) {
+            const chunks = buildMeshletLitChunks({ ...textured, tangents });
+            expect(chunks.normalMapPS).to.include('var n = dVertexNormalW;');
+            expect(chunks.normalMapPS, 'a second flip turns back faces away from the viewer').not.to.include('pcFrontFacing');
+        }
+    });
+
     it('threads one varying per UV channel up to the slot word limit and selects per slot', function () {
         const chunks = buildMeshletLitChunks({ textures: true, uvChannels: MESHLET_MAX_UV_CHANNELS + 5 });
         for (let n = 0; n < MESHLET_MAX_UV_CHANNELS; n++) {

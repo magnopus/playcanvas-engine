@@ -528,9 +528,11 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
 
     // Normal maps use the tangent frame baked into the meshlet pages. Assets without streamed
     // tangents retain their geometric normals; the baker emits tangents by default.
+    // dVertexNormalW already faces the viewer on back faces: two-sided materials run
+    // handleTwoSidedLighting before the frontend, and one-sided ones cull back faces.
     const normalMapPS = /* wgsl */ `
         fn getNormal() {
-            var n = select(-dVertexNormalW, dVertexNormalW, pcFrontFacing);
+            var n = dVertexNormalW;
             ${tan && uv0 ? /* wgsl */ `
             let normalSlotWord = ${material}.slotWords[${MATERIAL_SLOT.NORMAL}u];
             let tangentProjected = vMeshletTangentW - n * dot(vMeshletTangentW, n);
