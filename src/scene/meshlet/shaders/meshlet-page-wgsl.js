@@ -76,7 +76,8 @@ export const MESHLET_RECORD_STRUCT = [
 /** @type {StructFields} */
 export const MESHLET_TEX_RESIDENCY_STRUCT = [
     ['slotFamilyBias', 'u32', 'fineSlotLayer:16 (0xFFFF = tail only) | family:2 | tailStart:6 | sizeBias:8'],
-    ['minLodTailLayer', 'u32', 'minLod:16 (source mips, 0x7FFF = nothing resident) | tailLayer:16']
+    ['minLodTailLayer', 'u32', 'minLod:16 (source mips, 0x7FFF = nothing resident) | tailLayer:16'],
+    ['tile', 'u32', 'tileX:16 | tileY:16 - the tile in the fine layer, in units of the texture size']
 ];
 
 /**
@@ -114,6 +115,7 @@ export const meshletStructsWGSL = /* wgsl */ `
     fn meshletTexSizeBias(r : MeshletTexResidency) -> u32 { return (r.slotFamilyBias >> 24u) & 0xFFu; }
     fn meshletTexMinLod(r : MeshletTexResidency) -> u32 { return r.minLodTailLayer & 0xFFFFu; }
     fn meshletTexTailLayer(r : MeshletTexResidency) -> u32 { return r.minLodTailLayer >> 16u; }
+    fn meshletTexTile(r : MeshletTexResidency) -> vec2f { return vec2f(f32(r.tile & 0xFFFFu), f32(r.tile >> 16u)); }
 `;
 
 /**

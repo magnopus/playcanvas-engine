@@ -221,10 +221,11 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
 
     // Per-family sampling: family order is fixed (srgb, srgba, normal, linear); absent
     // families bind placeholders and are unreachable thanks to the minLod sentinel.
-    // The virtual mip chain per texture is [fine slot levels | tail levels], with the
-    // texture's sizeBias (its level offset inside the family arrays) applied: lod is
-    // computed in source-mip space, clamped to the resident range, then dispatched to the
-    // fine slot pool when the texture holds a slot and the level lies above the tail.
+    // The virtual mip chain per texture is [fine levels | tail levels]: lod is computed in
+    // source-mip space, clamped to the resident range, then dispatched to the fine pool when
+    // the texture holds a tile and the level lies above the tail. A texture smaller than its
+    // family's fine layers holds a tile of one, whose mip m lies at level m of the layer; the
+    // tail levels apply the texture's sizeBias (its level offset inside the tail array).
     const famNames = ['Srgb', 'Srgba', 'Normal', 'Linear'];
     // texture-state debug writes compile in only for the debug view (MESHLET_TEX_DEBUG)
     const texDebug = expr => `
@@ -241,9 +242,10 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
     ].join('\n        ')).join('\n        ') : '';
     const texFunctions = textures ? famNames.map((n, f) => {
         const slotLevels = (familyLevels[f]?.slotLevels ?? 0).toFixed(1);
+        const layerSize = (familySizes[f] ?? 4).toFixed(1);
         const tailMaxLod = ((familyLevels[f]?.tailLevels ?? 1) - 1).toFixed(1);
         return /* wgsl */ `
-            fn meshletSample${n}(uv: vec2f, wanted: f32, minLod: f32, sizeBias: f32, tailStart: f32, slotLayer: u32, tailLayer: i32) -> vec4f {
+            fn meshletSample${n}(uv: vec2f, wanted: f32, minLod: f32, sizeBias: f32, tailStart: f32, slotLayer: u32, tailLayer: i32, tile: vec2f) -> vec4f {
                 let lod = clamp(wanted, minLod, 30.0);
                 let comb = lod + sizeBias;
                 #ifdef MESHLET_TEX_DEBUG
@@ -252,10 +254,18 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
                 #endif
                 let tailFloor = max(tailStart + sizeBias - ${slotLevels}, 0.0);
                 if (slotLayer != 0xFFFFu && lod < tailStart) {
-                    let fineTop = tailStart + sizeBias - 1.0;
-                    let fineLod = clamp(comb, minLod + sizeBias, fineTop);
-                    ${texDebug('mix(mix(vec3f(0.2, 1.0, 0.2), vec3f(0.0, 0.3, 0.0), comb / max(fineTop + 1.0, 1.0)), vec3f(1.0, 0.0, 1.0), starved)')}
-                    let fineColor = textureSampleLevel(meshletFine${n}, meshletFine${n}Sampler, uv, i32(slotLayer), fineLod);
+                    let fineTop = tailStart - 1.0;
+                    let fineLod = clamp(lod, minLod, fineTop);
+                    ${texDebug('mix(mix(vec3f(0.2, 1.0, 0.2), vec3f(0.0, 0.3, 0.0), fineLod / max(fineTop + 1.0, 1.0)), vec3f(1.0, 0.0, 1.0), starved)')}
+                    var fineUv = uv;
+                    if (sizeBias > 0.0) {
+                        // wrap into the tile, and keep the filter footprint half a texel inside
+                        // it at the coarser of the two levels sampled, so no neighbour bleeds in
+                        let tiles = exp2(sizeBias);
+                        let inset = 0.5 * exp2(ceil(fineLod)) / ${layerSize};
+                        fineUv = clamp((tile + fract(uv)) / tiles, tile / tiles + inset, (tile + 1.0) / tiles - inset);
+                    }
+                    let fineColor = textureSampleLevel(meshletFine${n}, meshletFine${n}Sampler, fineUv, i32(slotLayer), fineLod);
                     let tailWeight = clamp(lod - (tailStart - 1.0), 0.0, 1.0);
                     if (tailWeight > 0.0) {
                         let tailColor = textureSampleLevel(meshletTail${n}, meshletTail${n}Sampler, uv, tailLayer, tailFloor);
@@ -272,7 +282,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
     const texDispatch = textures ? famNames.map((name, family) => /* wgsl */ `
             if (family == ${family}u) {
                 let srcSize = ${(familySizes[family] ?? 4).toFixed(1)} / exp2(sizeBias);
-                return meshletSample${name}(uv, meshletTexLod(ddx, ddy, srcSize), minLod, sizeBias, tailStart, slotLayer, tailLayer);
+                return meshletSample${name}(uv, meshletTexLod(ddx, ddy, srcSize), minLod, sizeBias, tailStart, slotLayer, tailLayer, tile);
             }`).join('') : '';
 
     const litEngineDeclarationPS = /* wgsl */ `
@@ -339,6 +349,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
             let tailStart = f32(meshletTexTailStart(resident));
             let slotLayer = meshletTexSlotLayer(resident);
             let tailLayer = i32(meshletTexTailLayer(resident));
+            let tile = meshletTexTile(resident);
 
             ${texDispatch}
             ${texDebug('vec3f(0.6, 0.6, 0.0)')}
@@ -377,7 +388,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
                 return fallback;
             }
             let uv = meshletSlotUv(slot, desc.x);
-            return meshletSampleResident(MeshletTexResidency(desc.y, desc.z), uv[0], uv[1], uv[2], fallback);
+            return meshletSampleResident(MeshletTexResidency(desc.y, desc.z, desc.w), uv[0], uv[1], uv[2], fallback);
         }
 
         // The frontend reads base colour twice (albedo, opacity) and ORM twice (metalness,

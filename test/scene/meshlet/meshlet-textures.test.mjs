@@ -117,6 +117,7 @@ describe('MeshletTextures', function () {
             expect(srgb.slotSize).to.equal(1024);
             expect(srgb.slotLevels).to.equal(2);
             expect(srgb.fineDemandTex).to.equal(1);
+            expect(srgb.fineDemandLayers, 'the big texture fills a layer').to.equal(1);
             expect(srgb.fine, 'the fine pool waits for the first transcode').to.equal(null);
 
             const r = textures.residencyCpu;
@@ -125,8 +126,9 @@ describe('MeshletTextures', function () {
             expect((r[0] >> 18) & 0x3F, 'tailStart').to.equal(2);
             expect((r[1] >> 16) & 0xFFFF, 'tail layer').to.equal(0);
             expect(r[1] & 0xFFFF, 'nothing resident yet').to.equal(MESHLET_TEX_NO_MINLOD);
-            expect(r[2 * 2] >>> 24, 'size bias of the small texture').to.equal(2);
-            expect(r[2 * 3 + 1] & 0xFFFF).to.equal(MESHLET_TEX_NO_MINLOD);
+            expect(r[2], 'no tile').to.equal(0);
+            expect(r[3 * 2] >>> 24, 'size bias of the small texture').to.equal(2);
+            expect(r[3 * 3 + 1] & 0xFFFF).to.equal(MESHLET_TEX_NO_MINLOD);
             textures.destroy();
         });
     });
@@ -144,15 +146,12 @@ describe('MeshletTextures', function () {
             // fabricate the fine pool the first transcode would have created
             const fam = textures.families[0];
             fam.fine = { destroy() {} };
-            fam.slotCount = 2;
             fam.slotBytes = 1000;
-            fam.slotTex = new Int32Array([-1, -1]);
-            fam.slotLastUsed = new Uint32Array(2);
-            fam.freeSlots = [1, 0];
+            textures._initFinePool(fam, 2);
             // never resolve fetches; the bookkeeping is what is under test
             textures._sources[0].fetchRegion = () => new Promise(() => {});
             // tails are "resident" so minLod bookkeeping is live
-            for (let i = 0; i < 3; i++) textures.residencyCpu[i * 2 + 1] = 2 | (i << 16);
+            for (let i = 0; i < 3; i++) textures.residencyCpu[i * 3 + 1] = 2 | (i << 16);
             textures._dirty = false;
             return { textures, fam };
         };
@@ -178,8 +177,8 @@ describe('MeshletTextures', function () {
             textures.processMarks(new Uint32Array([FINE, 0, 0]));
             const tex = textures.textures[0];
             expect(tex.slot).to.equal(0);
-            expect(fam.slotTex[0]).to.equal(0);
-            expect(fam.slotLastUsed[0]).to.equal(1);
+            expect(fam.holders.has(0)).to.equal(true);
+            expect(tex.lastUsed).to.equal(1);
             expect(textures.residencyCpu[0] & 0xFFFF).to.equal(0);
             expect(textures._dirty).to.equal(true);
             expect(textures._inFlight.size, 'mips 1 and 0 requested, coarse to fine').to.equal(2);
@@ -203,7 +202,7 @@ describe('MeshletTextures', function () {
             expect(textures.textures.map(t => t.slot)).to.deep.equal([0, 1, -1]);
             expect(textures.slotDenials).to.equal(1);
             expect(textures.fineEvictions, 'protected holders are never evicted').to.equal(0);
-            expect(Array.from(fam.slotTex)).to.deep.equal([0, 1]);
+            expect([...fam.holders]).to.deep.equal([0, 1]);
             textures.destroy();
         });
 
@@ -220,16 +219,107 @@ describe('MeshletTextures', function () {
             expect(textures.residencyCpu[1] & 0xFFFF, 'minLod falls back to the tail start').to.equal(2);
             expect(b.slot).to.equal(1);
             expect(textures.fineEvictions).to.equal(1);
-            expect(fam.pendingFree, 'the freed slot waits a frame for the residency rewrite').to.deep.equal([0]);
+            expect(fam.pendingFree, 'the freed layer waits a frame for the residency rewrite').to.deep.equal([0, 0]);
             expect(c.slot, 'the requester is denied this frame').to.equal(-1);
             expect(textures.slotDenials).to.equal(1);
 
             textures.processMarks(new Uint32Array([0, FINE, FINE]));   // frame 4: the slot is free now
             expect(c.slot).to.equal(0);
-            expect(Array.from(fam.slotTex), 'exactly one owner per slot').to.deep.equal([2, 1]);
+            expect([...fam.holders].sort(), 'exactly one owner per layer').to.deep.equal([1, 2]);
             expect(fam.pendingFree).to.deep.equal([]);
-            expect(fam.freeSlots).to.deep.equal([]);
+            expect(fam.free[0].size).to.equal(0);
             textures.destroy();
+        });
+
+        describe('tiles', function () {
+
+            // one 4096px linear texture and eight 1024px ones (tails at 256 and 128px): the
+            // 1024px textures take sixteenth-layer tiles of the 4096px layers
+            const setupTiles = (layers) => {
+                const textures = new MeshletTextures(device);
+                textures.maxFineSize = 4096;
+                textures.addResource({ arrays: [
+                    makeArray('linear_big', 4096, 1, 4),
+                    makeArray('linear_small', 1024, 8, 3)
+                ] }, 'x');
+                textures.finalize();
+                const rowTex = new Int32Array(9 * 4).fill(-1);
+                for (let t = 0; t < 9; t++) rowTex[t * 4] = t;
+                textures.setMaterialSlotMap(rowTex);
+                const fam = textures.families[3];
+                fam.fine = { destroy() {} };
+                fam.slotBytes = 1000;
+                textures._initFinePool(fam, layers);
+                textures._sources[0].fetchRegion = () => new Promise(() => {});
+                return { textures, fam };
+            };
+            const marks = (...wanted) => Uint32Array.from({ length: 9 }, (_, t) => (wanted.includes(t) ? 400 : 0));
+
+            it('counts demand by tile area, and sizes the pool to it', function () {
+                const { textures, fam } = setupTiles(1);
+                expect(fam.slotSize).to.equal(4096);
+                expect(textures.textures[1].sizeBias).to.equal(2);
+                expect(fam.fineDemandLayers, 'one layer plus eight sixteenths').to.equal(1.5);
+                expect(fam.fineDemandTiled).to.equal(8);
+                textures.poolBytes = 1e9;
+                expect(textures._fineSlotCount(fam), 'two layers, plus one against fragmentation').to.equal(3);
+                textures.destroy();
+            });
+
+            it('packs smaller textures into one layer, each at its own tile', function () {
+                const { textures } = setupTiles(2);
+                textures.processMarks(marks(0, 1, 2, 3, 4, 5));
+                const [big, ...small] = textures.textures;
+                expect(big.slot).to.equal(0);
+                expect(small.slice(0, 5).map(t => t.slot), 'five tiles of one layer').to.deep.equal([1, 1, 1, 1, 1]);
+                const positions = small.slice(0, 5).map(t => `${t.tileX},${t.tileY}`);
+                expect(new Set(positions).size, 'distinct tiles').to.equal(5);
+                expect(positions[0]).to.equal('0,0');
+                expect(positions[1]).to.equal('1,0');
+                expect(positions[2]).to.equal('0,1');
+                const r = textures.residencyCpu;
+                expect(r[2 * 3 + 2], 'tile word: x | y << 16').to.equal(1);
+                expect(r[3 * 3 + 2]).to.equal(1 << 16);
+                expect(textures.slotsUsed).to.equal(1 + 5 / 16);
+                expect(textures.slotDenials).to.equal(0);
+                textures.destroy();
+            });
+
+            it('merges freed tiles back into a whole layer for a large texture', function () {
+                const { textures, fam } = setupTiles(1);
+                textures.processMarks(marks(1, 2));                // two tiles split the only layer
+                expect(textures.textures[0].slot).to.equal(-1);
+                textures.processMarks(marks(0));                   // the big texture evicts both tiles
+                expect(textures.fineEvictions, 'one region cleared').to.equal(1);
+                expect(textures.textures[1].slot).to.equal(-1);
+                expect(textures.textures[2].slot).to.equal(-1);
+                expect(textures.textures[0].slot, 'denied until the tiles are released').to.equal(-1);
+                textures.processMarks(marks(0));
+                expect(textures.textures[0].slot, 'the merged layer').to.equal(0);
+                expect(fam.free.every(tiles => tiles.size === 0)).to.equal(true);
+                textures.destroy();
+            });
+
+            it('never evicts a region holding a wanted texture', function () {
+                const { textures } = setupTiles(1);
+                textures.processMarks(marks(1));
+                textures.processMarks(marks(0, 1));
+                expect(textures.textures[1].slot).to.equal(0);
+                expect(textures.textures[0].slot).to.equal(-1);
+                expect(textures.fineEvictions).to.equal(0);
+                expect(textures.slotDenials).to.equal(1);
+                textures.destroy();
+            });
+
+            it('evicts a whole larger holder to free a tile inside it', function () {
+                const { textures } = setupTiles(1);
+                textures.processMarks(marks(0));
+                textures.processMarks(marks(1));
+                expect(textures.textures[0].slot, 'the unwanted layer holder went').to.equal(-1);
+                textures.processMarks(marks(1));
+                expect(textures.textures[1].slot).to.equal(0);
+                textures.destroy();
+            });
         });
 
         it('raises the mip bias on eviction churn and decays it when the pool is quiet', function () {
@@ -268,14 +358,12 @@ describe('MeshletTextures', function () {
                     this.destroyed = true;
                 } };
             fam.fine = oldFine;
-            fam.slotCount = 1;
             fam.slotBytes = 1000;
-            fam.slotTex = new Int32Array([0]);
-            fam.slotLastUsed = new Uint32Array([7]);
-            fam.freeSlots = [];
-            textures.textures[0].slot = 0;
+            textures._initFinePool(fam, 1);
+            fam.free[0].clear();
+            textures._assignTile(0, fam, 0);
+            textures.textures[0].lastUsed = 7;
             textures.textures[0].fineMask = 0b11;
-            textures.residencyCpu[0] = 0;
             const copies = [];
             device.wgpu = {
                 limits: { maxTextureArrayLayers },
@@ -305,9 +393,9 @@ describe('MeshletTextures', function () {
             expect(oldFine.destroyed).to.equal(true);
             expect(copies.length, 'the above-tail levels of every old layer were copied').to.equal(fam.slotLevels);
             expect(copies[0].depthOrArrayLayers).to.equal(1);
-            expect(Array.from(fam.slotTex), 'the holder keeps slot 0').to.deep.equal([0, -1, -1, -1]);
-            expect(Array.from(fam.slotLastUsed)).to.deep.equal([7, 0, 0, 0]);
-            expect(fam.freeSlots, 'only the new slots are free').to.deep.equal([3, 2, 1]);
+            expect([...fam.holders], 'the holder keeps layer 0').to.deep.equal([0]);
+            expect(textures.textures[0].lastUsed).to.equal(7);
+            expect([...fam.free[0]], 'only the new layers are free').to.deep.equal([1, 2, 3]);
             expect(textures.textures[0].slot).to.equal(0);
             expect(textures.textures[0].fineMask, 'resident fine mips survive the regrow').to.equal(0b11);
             expect(ready.map(r => r.family)).to.deep.equal([0]);
@@ -330,7 +418,7 @@ describe('MeshletTextures', function () {
             textures.appendResource({ arrays: [makeArray('srgb_1', 1024, 3, 2)] }, 'y');
             textures.appendFinalize();
             expect(fam.slotCount).to.equal(2);
-            expect(fam.freeSlots).to.deep.equal([1]);
+            expect([...fam.free[0]]).to.deep.equal([1]);
             textures.destroy();
         });
     });

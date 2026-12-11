@@ -629,11 +629,12 @@ export const MATERIAL_SLOT = {
 /**
  * u32 per texture in the texResidency buffer: word 0 = fineSlotLayer:16 (0xFFFF = tail only) |
  * family:2 | tailStart:6 | sizeBias:8, word 1 = minLod:16 (source-mip space, 0x7FFF = nothing
- * resident) | tailLayer:16. Written by MeshletTextures, read by the lit chunks.
+ * resident) | tailLayer:16, word 2 = tileX:16 | tileY:16 (the texture's tile in its fine
+ * layer, in units of its own size). Written by MeshletTextures, read by the lit chunks.
  *
  * @type {number}
  */
-export const TEX_RESIDENCY_U32S = 2;
+export const TEX_RESIDENCY_U32S = 3;
 
 /**
  * Debug colour modes of the meshlet world (see MeshletWorld#setColorMode): the engine-lit

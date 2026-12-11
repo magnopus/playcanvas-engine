@@ -519,7 +519,7 @@ app.on('update', (dt) => {
         if (tex) {
             data.set(
                 'data.texStats',
-                `${tex.slotsUsed}/${tex.slotsTotal} fine slots, ${tex.fineFetches} fetched, ` +
+                `${tex.slotsUsed.toFixed(1)}/${tex.slotsTotal} fine layers, ${tex.fineFetches} fetched, ` +
                     `${tex.fineEvictions} evicted, bias ${tex.mipBias.toFixed(2)}`
             );
         }

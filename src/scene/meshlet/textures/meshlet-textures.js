@@ -1,7 +1,7 @@
 import { Debug } from '../../../core/debug.js';
 import {
     ADDRESS_REPEAT, BUFFERUSAGE_COPY_DST, FILTER_LINEAR, FILTER_LINEAR_MIPMAP_LINEAR,
-    PIXELFORMAT_RGBA8, isCompressedPixelFormat
+    PIXELFORMAT_RGBA8, isCompressedPixelFormat, pixelFormatInfo
 } from '../../../platform/graphics/constants.js';
 import { StorageBuffer } from '../../../platform/graphics/storage-buffer.js';
 import { Texture } from '../../../platform/graphics/texture.js';
@@ -87,23 +87,29 @@ const MIP_BIAS_MAX = 8;       // 8 levels coarser than any top is already under 
  * - The always-resident tail: every texture gets one layer holding its manifest tail mips
  *   (<= 256 px). One HTTP range request per source array loads it; it is the terminal
  *   fallback, so no pinning is ever needed.
- * - The demand-streamed fine pool: one slot-pool array per family, sized to the family's
- *   largest source resolution and holding only the mips above the tail. The cull pass feeds
+ * - The demand-streamed fine pool: one array per family whose layers are sized to the family's
+ *   largest source resolution and hold only the mips above the tail. A texture smaller than a
+ *   layer takes a square tile of one (a quarter per halving of its size, allocated as a
+ *   quadtree per layer), so a 1024 px texture costs a sixteenth of a 4096 px layer, not all
+ *   of it; the shader maps its UVs into the tile. The cull pass feeds
  *   back per-material texel rates (texelRateMarks); {@link processMarks} converts them to desired
  *   source mips, acquires LRU slots and fetches exactly the (layer, mip) byte ranges needed.
  *   VRAM is bounded by {@link poolBytes} - under pressure {@link mipBias} rises, pushing more
  *   textures under the tail top, which frees slots (same convergence as the geometry cut).
  *
- * Per-texture GPU state lives in the texResidency buffer, 2 u32 per flat texture index:
+ * Per-texture GPU state lives in the texResidency buffer, 3 u32 per flat texture index:
  * - word0: fineSlotLayer:16 (0xFFFF = tail-only) | familyIndex:2 | tailStart:6 | sizeBias:8
  *   (sizeBias = log2(familySlotSize / srcSize) - the level offset of a smaller texture
  *   inside its family arrays; tailStart = the texture's own fine/tail boundary in source
  *   mips, since its tail top may sit below the family's tail size)
  * - word1: minLod:16 (finest resident mip in source-mip space; 0x7FFF = nothing resident
  *   yet - the shader falls back to material factors) | tailLayer:16
+ * - word2: tileX:16 | tileY:16, the texture's tile in its fine layer, in units of its own size
+ *   (0 for a texture as large as the layer)
  *
- * The virtual mip chain the shader walks is [fine slot levels | tail levels] with the
- * sizeBias applied, so slot and tail sampling are seamless.
+ * The virtual mip chain the shader walks is [fine levels | tail levels]. A tile's mip m sits at
+ * level m of its layer, so the fine levels need no offset; the tail levels apply the
+ * sizeBias, so fine and tail sampling are seamless.
  *
  * @ignore
  */
@@ -134,7 +140,7 @@ class MeshletTextures {
 
     /**
      * Per (material row, slot) sampling descriptor, `vec4u(slotWord, residency word 0,
-     * residency word 1, 0)`, rebuilt from {@link residencyCpu} whenever residency changes. The
+     * residency word 1, residency word 2)`, rebuilt from {@link residencyCpu} whenever residency changes. The
      * fragment shader reads its slot's descriptor in one load whose address it knows up front,
      * instead of the dependent chain material table -> texture index -> residency (each hop a
      * full memory round-trip before the texture fetch can even start). See
@@ -224,6 +230,12 @@ class MeshletTextures {
 
     /** @type {Uint16Array|null} - per texture, this frame's desired texel rate. @private */
     _desiredTexelRate = null;
+
+    /** @type {Set<number>} - eviction search scratch: regions holding a wanted texture. @private */
+    _regionWanted = new Set();
+
+    /** @type {Map<number, number>} - eviction search scratch: region -> latest use. @private */
+    _regionLastUsed = new Map();
 
     /** @private */
     _warnedFineFailure = false;
@@ -332,8 +344,12 @@ class MeshletTextures {
                     tailTop,
                     tailStart: log2i(topSize / tailTop), // source mip where the tail begins
                     sizeBias: 0,                         // level offset in family arrays (finalize)
-                    fineMask: 0,                         // bit per source mip resident in the slot
-                    slot: -1
+                    fineMask: 0,                         // bit per source mip resident in the tile
+                    slot: -1,                            // fine layer of its tile, or -1
+                    tile: -1,                            // tile id (see _acquireTile), or -1
+                    tileX: 0,                            // tile position, in units of its size
+                    tileY: 0,
+                    lastUsed: 0                          // frame it was last wanted above its tail
                 });
             }
         }
@@ -411,16 +427,19 @@ class MeshletTextures {
                 levels: log2i(tailSize / MIN_MIP_SIZE) + 1,
                 slotSize: slotSize,
                 slotLevels: log2i(slotSize / tailSize), // fine levels above the tail top
-                slotCount: 0,
-                slotTex: null,      // Int32Array slot -> texIndex (-1 free)
-                slotLastUsed: null, // Uint32Array
-                freeSlots: [],
-                pendingFree: []
+                fineDemandLayers: 0,  // layers the fine-demanding textures fill, packed as tiles
+                fineDemandTiled: 0,   // fine-demanding textures smaller than a layer
+                slotCount: 0,         // fine layers
+                free: [],             // per tile depth, the free tile ids (see _acquireTile)
+                pendingFree: [],      // (tile id, depth) pairs released this frame
+                holders: null,        // Set of the texture indices holding a tile
+                noEvict: []           // per tile depth, the frame an eviction search last failed
             });
         }
 
         for (const tex of this.textures) {
             tex.sizeBias = log2i(this.families[tex.family].slotSize / tex.topSize);
+            this._countFineDemand(tex);
         }
 
         // residency: everything starts "nothing resident" - the shader uses factors only
@@ -469,6 +488,7 @@ class MeshletTextures {
             tex.tailLayer = fam.layerCount++;
             tex.sizeBias = log2i(fam.slotSize / tex.topSize);
             if (tex.topSize > tex.tailTop) fam.fineDemandTex++;
+            this._countFineDemand(tex);
         }
         return base;
     }
@@ -505,6 +525,7 @@ class MeshletTextures {
             const tex = this.textures[i];
             residency[i * TEX_RESIDENCY_U32S] = texResidencyWord0(tex, MATERIAL_SLOT_ABSENT);
             residency[i * TEX_RESIDENCY_U32S + 1] = MESHLET_TEX_NO_MINLOD | (tex.tailLayer << 16);
+            residency[i * TEX_RESIDENCY_U32S + 2] = 0;
         }
         this._assigned = count;
         this.residencyCpu = residency;
@@ -594,28 +615,60 @@ class MeshletTextures {
     }
 
     /**
-     * Fine slots a family is entitled to right now: its demand-weighted share of the fine
-     * pool bytes, never more slots than textures that can use one, capped by the largest
-     * array one GPU resource may be and by the device's array-layer limit. Re-derived when
-     * the pool is created and whenever appended resources raise the demand.
+     * Adds a texture's fine demand to its family's: the share of a fine layer its tile covers.
+     *
+     * @param {object} tex - The texture entry, with its sizeBias set.
+     * @private
+     */
+    _countFineDemand(tex) {
+        if (tex.topSize <= tex.tailTop) return;
+        const fam = this.families[tex.family];
+        fam.fineDemandLayers += 1 / (1 << (2 * tex.sizeBias));
+        if (tex.sizeBias > 0) fam.fineDemandTiled++;
+    }
+
+    /**
+     * Fine layers a family is entitled to right now: its demand-weighted share of the fine
+     * pool bytes, never more layers than its fine-demanding textures fill when packed as tiles
+     * (plus one, when some are tiles, for the fragmentation of mixed sizes), capped by the
+     * largest array one GPU resource may be and by the device's array-layer limit. Re-derived
+     * when the pool is created and whenever appended resources raise the demand.
      *
      * @param {object} info - The family.
-     * @returns {number} The slot count, at least 1.
+     * @returns {number} The layer count, at least 1.
      * @private
      */
     _fineSlotCount(info) {
         const totalDemand = this.families.reduce((n, f) => n + f.fineDemandTex, 0);
         const share = this.finePoolBytes * (info.fineDemandTex / Math.max(totalDemand, 1));
-        const maxLayers = this.device.wgpu?.limits?.maxTextureArrayLayers ?? 256;
-        return Math.max(Math.min(Math.floor(share / info.slotBytes), info.fineDemandTex, Math.floor(MAX_FINE_TEXTURE_BYTES / info.slotBytes), maxLayers), 1);
+        // tile and layer indices share a texture's 16-bit residency field with the 0xFFFF sentinel
+        const maxLayers = Math.min(this.device.wgpu?.limits?.maxTextureArrayLayers ?? 256, 0xFFFF);
+        const needed = Math.min(Math.ceil(info.fineDemandLayers - 1e-9) + (info.fineDemandTiled ? 1 : 0), info.fineDemandTex);
+        return Math.max(Math.min(Math.floor(share / info.slotBytes), needed, Math.floor(MAX_FINE_TEXTURE_BYTES / info.slotBytes), maxLayers), 1);
     }
 
     /**
-     * Regrows a family's fine slot pool to its current entitlement, keeping every resident
-     * slot: the occupied layers are copied GPU-side into the larger array at the same slot
-     * index, so texture residency words, in-flight fetches (they upload by slot index into
+     * Sets up an empty fine pool's tile bookkeeping: every layer one free whole-layer tile.
+     *
+     * @param {object} info - The family.
+     * @param {number} layers - Layers in the pool.
+     * @private
+     */
+    _initFinePool(info, layers) {
+        info.slotCount = layers;
+        info.free = [new Set()];
+        for (let l = 0; l < layers; l++) info.free[0].add(l);
+        info.pendingFree = [];
+        info.holders = new Set();
+        info.noEvict = [];
+    }
+
+    /**
+     * Regrows a family's fine pool to its current entitlement, keeping every resident tile:
+     * the occupied layers are copied GPU-side into the larger array at the same layer index,
+     * so texture residency words, in-flight fetches (they upload by layer and tile into
      * whatever `fine` is when they land) and the LRU state all carry over unchanged. Only the
-     * new slots join the free list.
+     * new layers join the free tiles.
      *
      * @param {number} family - Family index.
      * @private
@@ -629,13 +682,8 @@ class MeshletTextures {
         // only the above-tail levels are ever written
         this._copyLayers(old, fine, info.slotLevels, info.slotSize);
 
-        const slotTex = new Int32Array(slotCount).fill(-1);
-        slotTex.set(info.slotTex);
-        const slotLastUsed = new Uint32Array(slotCount);
-        slotLastUsed.set(info.slotLastUsed);
-        for (let s = slotCount - 1; s >= info.slotCount; s--) info.freeSlots.push(s);
-        info.slotTex = slotTex;
-        info.slotLastUsed = slotLastUsed;
+        const whole = this._freeTiles(info, 0);
+        for (let l = info.slotCount; l < slotCount; l++) whole.add(l);
         info.slotCount = slotCount;
         old.destroy();
         info.fine = fine;
@@ -707,21 +755,22 @@ class MeshletTextures {
             desc[i * 4] = word;
             desc[i * 4 + 1] = resident ? residency[tex * TEX_RESIDENCY_U32S] : 0;
             desc[i * 4 + 2] = resident ? residency[tex * TEX_RESIDENCY_U32S + 1] : MESHLET_TEX_NO_MINLOD;
-            desc[i * 4 + 3] = 0;
+            desc[i * 4 + 3] = resident ? residency[tex * TEX_RESIDENCY_U32S + 2] : 0;
         }
         this.slotDescBuffer.write(0, desc);
     }
 
-    /** @type {number} - fine slots in use across families. */
+    /** @type {number} - fine layers in use across families, counting each tile as its share. */
     get slotsUsed() {
         let used = 0;
         for (const fam of this.families) {
-            if (fam.slotTex) for (let s = 0; s < fam.slotTex.length; s++) used += fam.slotTex[s] >= 0 ? 1 : 0;
+            if (!fam.holders) continue;
+            for (const texIndex of fam.holders) used += 1 / (1 << (2 * this.textures[texIndex].sizeBias));
         }
         return used;
     }
 
-    /** @type {number} - total fine slots across families. */
+    /** @type {number} - total fine layers across families. */
     get slotsTotal() {
         return this.families.reduce((n, fam) => n + fam.slotCount, 0);
     }
@@ -746,10 +795,8 @@ class MeshletTextures {
     get poolBytesUsed() {
         let bytes = 0;
         for (const fam of this.families) {
-            if (!fam.slotTex) continue;
-            for (let s = 0; s < fam.slotTex.length; s++) {
-                if (fam.slotTex[s] >= 0) bytes += fam.slotBytes;
-            }
+            if (!fam.holders) continue;
+            for (const texIndex of fam.holders) bytes += fam.slotBytes / (1 << (2 * this.textures[texIndex].sizeBias));
         }
         return bytes;
     }
@@ -804,10 +851,9 @@ class MeshletTextures {
         // recycle last frame's evictions now - the residency rewrite has been on the GPU for
         // a frame, so nothing samples the recycled slot's old content any more
         for (const fam of this.families) {
-            if (fam.pendingFree.length) {
-                fam.freeSlots.push(...fam.pendingFree);
-                fam.pendingFree.length = 0;
-            }
+            const pending = fam.pendingFree;
+            for (let k = 0; k < pending.length; k += 2) this._releaseTile(fam, pending[k], pending[k + 1]);
+            pending.length = 0;
         }
 
         let wantedAboveTail = 0;
@@ -828,17 +874,14 @@ class MeshletTextures {
             }
 
             if (tex.slot < 0) {
-                const slot = this._acquireSlot(fam, desiredTexelRate);
-                if (slot < 0) {
+                const tile = this._acquireTile(fam, tex.sizeBias, desiredTexelRate);
+                if (tile < 0) {
                     denials++;
                     continue;
                 }
-                tex.slot = slot;
-                fam.slotTex[slot] = i;
-                this.residencyCpu[i * TEX_RESIDENCY_U32S] = texResidencyWord0(tex, slot);
-                this._dirty = true;
+                this._assignTile(i, fam, tile);
             }
-            fam.slotLastUsed[tex.slot] = this._frame;
+            tex.lastUsed = this._frame;
 
             // fetch missing fine mips, coarse to fine
             for (let m = tex.tailStart - 1; m >= desiredMip; m--) {
@@ -880,45 +923,187 @@ class MeshletTextures {
     }
 
     /**
+     * The free tile set of a family at a tile depth, created on first use.
+     *
      * @param {object} fam - The family.
-     * @param {Uint16Array} desiredTexelRate - This frame's per-texture demand (protects hot slots).
-     * @returns {number} A free or LRU-evicted slot, or -1.
+     * @param {number} depth - Tile depth: 0 is a whole layer, each level down a quarter.
+     * @returns {Set<number>} The free tile ids at that depth.
      * @private
      */
-    _acquireSlot(fam, desiredTexelRate) {
-        if (fam.freeSlots.length) return fam.freeSlots.pop();
+    _freeTiles(fam, depth) {
+        while (fam.free.length <= depth) fam.free.push(new Set());
+        return fam.free[depth];
+    }
+
+    /**
+     * Takes a free tile at a depth, splitting the smallest free larger tile when none is free.
+     * A tile id at depth d is `layer << 2d | quadrant path`, two bits per level from the
+     * layer down, so a tile's parent is `id >> 2` and its children are `id << 2 | 0..3`.
+     * Failing that, evicts the least recently wanted group of tiles that frees one (see
+     * {@link _evictForTile}); the freed tile is handed out next frame, after the residency
+     * rewrite reached the GPU, so this frame's requester is denied.
+     *
+     * @param {object} fam - The family.
+     * @param {number} depth - The tile depth wanted (the texture's sizeBias).
+     * @param {Uint16Array} desiredTexelRate - This frame's per-texture demand (protects hot tiles).
+     * @returns {number} The tile id, or -1.
+     * @private
+     */
+    _acquireTile(fam, depth, desiredTexelRate) {
+        const free = fam.free;
+        for (let d = Math.min(depth, free.length - 1); d >= 0; d--) {
+            const tiles = free[d];
+            if (!tiles.size) continue;
+            let tile = tiles.values().next().value;
+            tiles.delete(tile);
+            // split down to the wanted size, keeping the first quadrant each time
+            for (; d < depth; d++) {
+                tile <<= 2;
+                const quarters = this._freeTiles(fam, d + 1);
+                quarters.add(tile | 1);
+                quarters.add(tile | 2);
+                quarters.add(tile | 3);
+            }
+            return tile;
+        }
+        this._evictForTile(fam, depth, desiredTexelRate);
+        return -1;
+    }
+
+    /**
+     * Evicts the holders of one tile-sized region so it frees for a request at `depth`: the
+     * region is a tile at that depth (with every smaller holder inside it), or the larger tile
+     * of a holder that contains one. Regions holding a texture wanted this frame are
+     * protected; of the rest, the one whose most recent use is oldest goes. One search per
+     * depth per frame is enough when it finds nothing - nothing frees until the next frame.
+     *
+     * @param {object} fam - The family.
+     * @param {number} depth - The tile depth wanted.
+     * @param {Uint16Array} desiredTexelRate - This frame's per-texture demand.
+     * @private
+     */
+    _evictForTile(fam, depth, desiredTexelRate) {
+        if (fam.noEvict[depth] === this._frame) return;
+        const wanted = this._regionWanted;
+        const lastUsed = this._regionLastUsed;
+        wanted.clear();
+        lastUsed.clear();
+        for (const texIndex of fam.holders) {
+            const key = this._regionKey(this.textures[texIndex], depth);
+            if (desiredTexelRate[texIndex] > 0) wanted.add(key);
+            lastUsed.set(key, Math.max(lastUsed.get(key) ?? 0, this.textures[texIndex].lastUsed));
+        }
         let best = -1;
-        let bestUsed = 0xFFFFFFFF;
-        for (let s = 0; s < fam.slotCount; s++) {
-            const holder = fam.slotTex[s];
-            // a slot with no holder that is not on the free list was evicted earlier this frame
-            // and sits in pendingFree: handing it out now and again from the free list next
-            // frame would give two textures the same slot, each uploading over the other's mips
-            if (holder < 0) continue;
-            if (desiredTexelRate[holder] > 0) continue; // wanted this frame
-            if (fam.slotLastUsed[s] < bestUsed) {
-                bestUsed = fam.slotLastUsed[s];
-                best = s;
+        let bestUsed = Infinity;
+        for (const [key, used] of lastUsed) {
+            if (!wanted.has(key) && used < bestUsed) {
+                bestUsed = used;
+                best = key;
             }
         }
-        if (best < 0) return -1;
-        // Evict the least recently wanted holder. The slot is reused only next frame, after the
-        // residency rewrite reached the GPU: it goes through pendingFree, and this frame's
-        // requester is denied.
-        const victim = fam.slotTex[best];
-        const tex = this.textures[victim];
+        if (best < 0) {
+            fam.noEvict[depth] = this._frame;
+            return;
+        }
+        for (const texIndex of fam.holders) {
+            if (this._regionKey(this.textures[texIndex], depth) === best) this._releaseHolder(fam, texIndex);
+        }
+        this.fineEvictions++;
+    }
+
+    /**
+     * The region an eviction for a tile at `depth` would clear to free a holder's tile: its
+     * ancestor at that depth, or its own tile when that is larger. Keyed with the region's
+     * depth, as tile ids repeat across depths.
+     *
+     * @param {object} tex - The holding texture.
+     * @param {number} depth - The tile depth wanted.
+     * @returns {number} The region key.
+     * @private
+     */
+    _regionKey(tex, depth) {
+        const d = tex.sizeBias;
+        return d >= depth ? (tex.tile >> (2 * (d - depth))) * 16 + depth : tex.tile * 16 + d;
+    }
+
+    /**
+     * Points a texture at a tile it now holds.
+     *
+     * @param {number} texIndex - Flat texture index.
+     * @param {object} fam - Its family.
+     * @param {number} tile - The tile id, at the texture's depth (sizeBias).
+     * @private
+     */
+    _assignTile(texIndex, fam, tile) {
+        const tex = this.textures[texIndex];
+        const depth = tex.sizeBias;
+        let x = 0;
+        let y = 0;
+        for (let d = depth - 1; d >= 0; d--) {
+            const quadrant = (tile >> (2 * d)) & 3;
+            x = (x << 1) | (quadrant & 1);
+            y = (y << 1) | (quadrant >> 1);
+        }
+        tex.tile = tile;
+        tex.slot = tile >> (2 * depth);
+        tex.tileX = x;
+        tex.tileY = y;
+        fam.holders.add(texIndex);
+        const r = texIndex * TEX_RESIDENCY_U32S;
+        this.residencyCpu[r] = texResidencyWord0(tex, tex.slot);
+        this.residencyCpu[r + 2] = x | (y << 16);
+        this._dirty = true;
+    }
+
+    /**
+     * Takes a texture's tile away: its residency falls back to the tail, and the tile frees
+     * next frame, after the residency rewrite reached the GPU - until then nothing may write
+     * it, so it waits in pendingFree.
+     *
+     * @param {object} fam - The family.
+     * @param {number} texIndex - The holding texture.
+     * @private
+     */
+    _releaseHolder(fam, texIndex) {
+        const tex = this.textures[texIndex];
+        fam.pendingFree.push(tex.tile, tex.sizeBias);
+        fam.holders.delete(texIndex);
         tex.slot = -1;
+        tex.tile = -1;
         tex.fineMask = 0;
-        this.residencyCpu[victim * TEX_RESIDENCY_U32S] = texResidencyWord0(tex, MATERIAL_SLOT_ABSENT);
-        const tailMin = this.residencyCpu[victim * TEX_RESIDENCY_U32S + 1] & 0xFFFF;
+        const r = texIndex * TEX_RESIDENCY_U32S;
+        this.residencyCpu[r] = texResidencyWord0(tex, MATERIAL_SLOT_ABSENT);
+        this.residencyCpu[r + 2] = 0;
+        const tailMin = this.residencyCpu[r + 1] & 0xFFFF;
         if (tailMin !== MESHLET_TEX_NO_MINLOD) {
-            this.residencyCpu[victim * TEX_RESIDENCY_U32S + 1] = (tex.tailStart & 0xFFFF) | (tex.tailLayer << 16);
+            this.residencyCpu[r + 1] = (tex.tailStart & 0xFFFF) | (tex.tailLayer << 16);
         }
         this._dirty = true;
-        this.fineEvictions++;
-        fam.slotTex[best] = -1;
-        fam.pendingFree.push(best);
-        return -1;
+    }
+
+    /**
+     * Returns a tile to the free sets, merging it with its three siblings into their parent
+     * while they are all free.
+     *
+     * @param {object} fam - The family.
+     * @param {number} tile - The tile id.
+     * @param {number} depth - Its depth.
+     * @private
+     */
+    _releaseTile(fam, tile, depth) {
+        while (depth > 0) {
+            const tiles = this._freeTiles(fam, depth);
+            const first = tile & ~3;
+            let siblings = 0;
+            for (let q = 0; q < 4; q++) {
+                if ((first | q) !== tile && tiles.has(first | q)) siblings++;
+            }
+            if (siblings < 3) break;
+            for (let q = 0; q < 4; q++) tiles.delete(first | q);
+            tile = first >> 2;
+            depth--;
+        }
+        this._freeTiles(fam, depth).add(tile);
     }
 
     /**
@@ -942,17 +1127,17 @@ class MeshletTextures {
         }
         const fam = this.families[tex.family];
         // a request still queued when its slot goes away is dropped unsent
-        const stillWanted = () => !this._destroyed && tex.slot >= 0 && fam.slotTex[tex.slot] === texIndex;
+        const tile = tex.tile;
+        const stillWanted = () => !this._destroyed && tex.slot >= 0 && tex.tile === tile;
         tex.source.fetchRegion(tex.array.container.uri, r[0], r[1], FETCH_PRIORITY_FINE, stillWanted).then((bytes) => {
             if (!bytes || this._destroyed) return null;
             return transcodeKtx2(this.transcode, this.device, bytes.slice(0), FAMILY_HAS_ALPHA[tex.family]);
         }).then((result) => {
             this._inFlight.delete(key);
             if (!result || this._destroyed) return;
-            // the slot may have been evicted while the fetch was in flight
-            if (tex.slot < 0 || fam.slotTex[tex.slot] !== texIndex || !fam.fine) return;
-            const level = sourceMip + tex.sizeBias;
-            fam.fine.impl.uploadTypedArrayData(this.device, new Uint8Array(result.levels[0]), level, tex.slot);
+            // the tile may have been evicted while the fetch was in flight
+            if (tex.slot < 0 || tex.tile !== tile || !fam.fine) return;
+            this._uploadTile(fam, tex, new Uint8Array(result.levels[0]), sourceMip);
             tex.fineMask |= 1 << sourceMip;
             this.fineFetches++;
             // minLod refines only contiguously from the tail downwards - a gap would make the
@@ -973,6 +1158,36 @@ class MeshletTextures {
             }
             this.fineFailures++;
         });
+    }
+
+    /**
+     * Uploads one source mip into a texture's tile: mip m of a tile lies at level m of its
+     * layer, offset by the tile position at that level's size. Fine mips are at least 8 px
+     * (twice a tail top of at least 4), so a tile's origin stays on the 4x4 block grid.
+     *
+     * @param {object} fam - The family.
+     * @param {object} tex - The texture entry, holding a tile.
+     * @param {Uint8Array} data - The transcoded mip.
+     * @param {number} mip - Its source mip.
+     * @private
+     */
+    _uploadTile(fam, tex, data, mip) {
+        if (tex.sizeBias === 0) {
+            fam.fine.impl.uploadTypedArrayData(this.device, data, mip, tex.slot);
+            return;
+        }
+        const size = Math.max(tex.topSize >> mip, 1);
+        const info = pixelFormatInfo.get(fam.fine.format);
+        const blocks = Math.ceil(size / 4);
+        const extent = info.blockSize ? blocks * 4 : size;
+        this.device.wgpu.queue.writeTexture(
+            { texture: fam.fine.impl.gpuTexture, mipLevel: mip, origin: [tex.tileX * size, tex.tileY * size, tex.slot] },
+            data,
+            info.blockSize ?
+                { offset: 0, bytesPerRow: info.blockSize * blocks, rowsPerImage: blocks } :
+                { offset: 0, bytesPerRow: info.size * size, rowsPerImage: size },
+            { width: extent, height: extent, depthOrArrayLayers: 1 }
+        );
     }
 
     /**
@@ -1016,10 +1231,7 @@ class MeshletTextures {
                 slotBytes += TextureUtils.calcLevelGpuSize(size, size, 1, format);
             }
             info.slotBytes = slotBytes;
-            info.slotCount = this._fineSlotCount(info);
-            info.slotTex = new Int32Array(info.slotCount).fill(-1);
-            info.slotLastUsed = new Uint32Array(info.slotCount);
-            for (let s = info.slotCount - 1; s >= 0; s--) info.freeSlots.push(s);
+            this._initFinePool(info, this._fineSlotCount(info));
 
             info.fine = this._createFamilyTexture(family, `MeshletFine-${name}`, info.slotSize, info.slotCount, format, false);
         }

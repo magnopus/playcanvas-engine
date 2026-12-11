@@ -84,10 +84,18 @@ describe('buildMeshletLitChunks', function () {
         expect(source).not.to.match(/textureSample(?:Grad)?\(/);
         expect(source).to.include('return mix(fineColor, tailColor, tailWeight)');
         for (const family of ['Srgb', 'Srgba', 'Normal', 'Linear']) {
-            expect(source).to.include(`textureSampleLevel(meshletFine${family}, meshletFine${family}Sampler, uv, i32(slotLayer), fineLod)`);
+            expect(source).to.include(`textureSampleLevel(meshletFine${family}, meshletFine${family}Sampler, fineUv, i32(slotLayer), fineLod)`);
             expect(source).to.include(`textureSampleLevel(meshletTail${family}, meshletTail${family}Sampler, uv, tailLayer, tailFloor)`);
             expect(source).to.include(`textureSampleLevel(meshletTail${family}, meshletTail${family}Sampler, uv, tailLayer, tailLod)`);
         }
+    });
+
+    it('maps a smaller texture\'s UVs into its tile of the fine layer, inset against bleeding', function () {
+        const source = buildMeshletLitChunks(textured).litEngineDeclarationPS;
+        expect(source).to.include('fineUv = clamp((tile + fract(uv)) / tiles, tile / tiles + inset, (tile + 1.0) / tiles - inset);');
+        // a texture as large as the layer keeps hardware wrap
+        expect(source).to.include('if (sizeBias > 0.0) {');
+        expect(source).to.include('MeshletTexResidency(desc.y, desc.z, desc.w)');
     });
 
     it('decodes per-instance EPIC lightmaps without changing unlightmapped lighting', function () {
