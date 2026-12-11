@@ -177,9 +177,9 @@ export function Controls({ observer }) {
                     <SliderInput
                         binding={new BindingTwoWay()}
                         link={{ observer, path: 'data.texPoolMb' }}
-                        min={8}
-                        max={256}
-                        step={8}
+                        min={32}
+                        max={1024}
+                        step={32}
                         precision={0}
                     />
                 </LabelGroup>

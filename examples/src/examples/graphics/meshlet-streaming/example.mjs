@@ -5,11 +5,14 @@
 // render their nearest resident ancestor, and the scene refines coarse to fine with no holes. A
 // grid of Stanford bunnies (a separately baked asset sharing the world) sits in the street.
 // Toggle two-phase HZB occlusion and watch the triangle count drop when buildings occlude the
-// street. Needs a local Bistro bake, see examples/assets/meshlets/README.md.
+// street. The camera sways on its own until the first click, wheel or key press, then the
+// camera controls take over (orbit with the left button, fly with the right button and WASD).
+// Needs a local Bistro bake, see examples/assets/meshlets/README.md.
 //
 // @flag WEBGL_DISABLED
 // @flag HIDDEN_IN_DEV
 
+import { CameraControls } from 'playcanvas/scripts/esm/camera-controls.mjs';
 import {
     ADDRESS_CLAMP_TO_EDGE,
     BLEND_NORMAL,
@@ -35,6 +38,7 @@ import {
     Quat,
     RenderComponentSystem,
     RenderTarget,
+    ScriptComponentSystem,
     StandardMaterial,
     TEXTURETYPE_RGBP,
     TRACEID_GPU_TIMINGS,
@@ -83,7 +87,8 @@ createOptions.componentSystems = [
     RenderComponentSystem,
     CameraComponentSystem,
     LightComponentSystem,
-    MeshletComponentSystem
+    MeshletComponentSystem,
+    ScriptComponentSystem
 ];
 createOptions.resourceHandlers = [TextureHandler, ContainerHandler];
 
@@ -132,7 +137,7 @@ data.set('data', {
     slab: params.get('slab') === '1',
     occluder: params.get('occluder') !== '0',
     bunnies: true,
-    texPoolMb: parseInt(params.get('texpool') ?? '96', 10),
+    texPoolMb: parseInt(params.get('texpool') ?? '512', 10),
     // geometry VRAM budget: covers all meshlet geometry buffers, not just the page pool
     geoPoolMb: parseInt(params.get('geopool') ?? '512', 10),
     shadows: params.get('shadows') !== '0',
@@ -285,8 +290,27 @@ camera.addComponent('camera', {
     farClip: radius * 10
 });
 camera.camera.renderTarget = renderTarget;
+camera.addComponent('script');
 app.root.addChild(camera);
 director.cameraComponent = camera.camera;
+
+// The controls stay disabled while the scripted sway drives the camera, so its per-frame pose is
+// not fought over. The first user input hands them the current pose; the listener captures on
+// the window, ahead of the controls' own canvas listeners, so that input already moves the camera.
+const controls = /** @type {CameraControls} */ (camera.script.create(CameraControls));
+Object.assign(controls, { moveSpeed: 6, moveFastSpeed: 25, moveSlowSpeed: 1.5 });
+controls.enabled = false;
+const lookTarget = new Vec3();
+let userCamera = false;
+const takeControl = () => {
+    if (userCamera) return;
+    userCamera = true;
+    controls.reset(lookTarget, camera.getPosition());
+    controls.enabled = true;
+};
+for (const type of ['pointerdown', 'wheel', 'keydown']) {
+    window.addEventListener(type, takeControl, { capture: true, once: true });
+}
 
 // engine lighting: IBL env atlas + a shadowed sun over the street
 app.scene.envAtlas = assets.helipad.resource;
@@ -394,25 +418,28 @@ app.on('update', (dt) => {
         sizeChangedAt = -1;
     }
 
-    // ?freeze=1 stops the camera sway (isolates temporal artifacts from motion)
-    if (params.get('freeze') !== '1') angle += dt * 0.25;
-    // fixed low vantage outside the block (an orbit would clip through buildings); the gentle
-    // look sway keeps disocclusion happening so phase 2 stays visibly active
-    const a = 0.6;
-    const r = radius * 0.3;
-    camera.setLocalPosition(center.x + Math.sin(a) * r, center.y + radius * 0.02, center.z + Math.cos(a) * r);
-    // look at the bunny grid down the street (the occlusion test's subject), with a gentle
-    // sway so disocclusion keeps happening and phase 2 stays visibly active
-    camera.lookAt(
-        streetCenter.x + Math.sin(angle) * radius * 0.02,
-        2.0 + Math.cos(angle * 0.7) * radius * 0.008,
-        streetCenter.z + Math.cos(angle * 0.8) * radius * 0.02
-    );
+    if (!userCamera) {
+        // ?freeze=1 stops the camera sway (isolates temporal artifacts from motion)
+        if (params.get('freeze') !== '1') angle += dt * 0.25;
+        // fixed low vantage outside the block (an orbit would clip through buildings); the gentle
+        // look sway keeps disocclusion happening so phase 2 stays visibly active
+        const a = 0.6;
+        const r = radius * 0.3;
+        camera.setLocalPosition(center.x + Math.sin(a) * r, center.y + radius * 0.02, center.z + Math.cos(a) * r);
+        // look at the bunny grid down the street (the occlusion test's subject), with a gentle
+        // sway so disocclusion keeps happening and phase 2 stays visibly active
+        lookTarget.set(
+            streetCenter.x + Math.sin(angle) * radius * 0.02,
+            2.0 + Math.cos(angle * 0.7) * radius * 0.008,
+            streetCenter.z + Math.cos(angle * 0.8) * radius * 0.02
+        );
 
-    // ?near=1 parks the camera by the shopfront - exercises fine texture streaming
-    if (params.get('near') === '1') {
-        camera.setLocalPosition(streetCenter.x + 6, 2.5, streetCenter.z + 6);
-        camera.lookAt(streetCenter.x + 20, 3, streetCenter.z - 2);
+        // ?near=1 parks the camera by the shopfront - exercises fine texture streaming
+        if (params.get('near') === '1') {
+            camera.setLocalPosition(streetCenter.x + 6, 2.5, streetCenter.z + 6);
+            lookTarget.set(streetCenter.x + 20, 3, streetCenter.z - 2);
+        }
+        camera.lookAt(lookTarget);
     }
 
     // slide the occluder wall across the camera-to-grid line. It is sized from the grid's
