@@ -1,5 +1,19 @@
 # Directional virtual shadow maps for meshlets
 
+## Volumetric lighting
+
+[Tidal](../../examples/src/examples/graphics/meshlet-waterpark/example.mjs) uses the same
+directional light for CameraFrame fog and virtual shadows. When the camera and light match,
+the WebGPU fog pass samples the published atlas directly. The sun can leave `castShadows`
+disabled. Other lights and cameras keep their existing shadow paths.
+
+Surface depth alone misses empty space and sky rays. The demand pass marks a coarse level along
+view rays out to the nearer of opaque geometry and the fog range, capped by the virtual shadow
+distance. The histogram's high bit records volume coverage. Surface pixels retain priority for
+slots and updates. The march checks the slot, signed tile, level and epoch on page crossings and
+compares one light-space depth per step. Missing pages transmit light until published, so a
+camera cut can briefly brighten the fog. PCSS remains a surface filter.
+
 ## Running the virtual sun
 
 [Caldera](../../examples/src/examples/graphics/meshlet-caldera/example.mjs) and [Zorah](../../examples/src/examples/graphics/meshlet-zorah/example.mjs) now use virtual sun shadows by default on WebGPU. Both disable conventional shadow casting on the sun. Bistro keeps conventional cascades by default and offers a CameraFrame comparison.
@@ -21,6 +35,53 @@ Only lit meshlet materials receive the directional visibility term. Casters use 
 Lighting reconstructs the geometric receiver plane from screen derivatives before divergent page lookup. Four texture gathers supply a 4×4 footprint for a subtexel-interpolated tent filter. Each tap biases depth toward the light for the local slope, with extrapolation limited near grazing angles. The two guard texels keep all taps inside the physical slot. Missing pages search coarser resident levels, then return fully lit. No coarse level is guaranteed, so camera cuts and streaming can expose temporary gaps. The HUD counts reservations before admission feedback. Raster totals include rejected attempts and retries.
 
 In 1280×720 Chrome WebGPU checks, the starting views settled with zero missing requests and zero reported fallback on Caldera (2 and 4 GiB geometry pools) and Zorah. Matched on/off captures showed shadows, and neither conventional shadow path was enabled. These are stationary checks. The performance results below predate virtual lighting and include the conventional maps where indicated.
+
+## Directional PCSS
+
+Append `&pcss=1` to Caldera or Zorah, or `&virtual=1&pcss=1` to Bistro. The default remains the four-gather tent filter. The examples pass the component's underlying `Light` into `MeshletShadowDemand`. Passing a plain node keeps the tent filter. Keep conventional sun casting disabled. A device where PlayCanvas falls back from `SHADOW_PCSS_32F` also keeps the tent.
+
+| Light setting | URL parameter | PCSS example default |
+|---|---|---:|
+| `shadowBlockerSamples` | `blockers` | 16 |
+| `shadowSamples` | `samples` | 16 |
+| `penumbraSize` | `penumbra` | 0.00465 |
+| `penumbraFalloff` | `falloff` | 1 |
+
+For linear falloff, size is the ratio of filter radius to blocker separation along the light direction. The default approximates the sun's angular radius. Try `&penumbra=0.015` for more visible softness. With zero blocker samples, size is a fixed radius in metres. Changing filter settings reuses the existing depth pages. The shader shares the conventional WGSL Vogel disk and penumbra curve. By default the rotation at each screen pixel stays fixed.
+
+Virtual filtering limits blocker search to six texels and filtering to twelve. Taps beyond the two-texel guard validate the adjacent page's signed coordinates, ID and epoch. Missing neighbours are excluded from the average. The tent handles empty searches and radii up to 1.5 texels. A conservative ray bound against the expanded caster box skips the search when even the farthest possible blocker would use the tent. Wide penumbras can show noise, especially at low sample counts, and clip-level transitions can change the world-space limit.
+
+### Temporal sampling
+
+For Caldera and Zorah try `&pcss=1&blockers=4&samples=8&pcssTemporal=1`. Set `pcssTemporal=0` to compare fixed sampling. The virtual receiver rotates the blocker and filter disks independently using the first two channels of the renderer's per-view blue noise jitter. The centre blocker tap stays fixed. CameraFrame resolves the result through its existing TAA history. Unjittered views supply zero offsets. Toggling the shader variant keeps cached pages intact.
+
+We measured display brightness RMS error against fixed 64+64 with TAA on, at 1280×720 on M3 Max WebGPU. Each mode followed the same 128-frame Halton cycle. We sampled 12 consecutive frames at rest and 12 during a short camera move. Water and SSAO were off. Zorah used chunks 003 and 004 at 0.6 render scale. We kept pixels where the two fixed 16+16 repeats agreed within one brightness level and at least one candidate differed from the reference by two or more. Errors are on a 0–255 scale, lower is better. The wider test also includes a filter-only rotation experiment in the selection mask. Compare columns within a row.
+
+| Scene and penumbra size | Camera | Fixed 4+8 | Rotating 4+8 | Fixed 16+16 |
+|---|---|---:|---:|---:|
+| Caldera 0.00465 | Still | 4.88 | 4.75 | 4.40 |
+| Caldera 0.00465 | Moving | 3.93 | 4.57 | 4.06 |
+| Zorah 0.00465 | Still | 5.72 | 3.58 | 3.39 |
+| Zorah 0.00465 | Moving | 4.13 | 4.44 | 3.74 |
+| Caldera 0.015 | Still | 3.38 | 2.14 | 2.40 |
+| Caldera 0.015 | Moving | 2.95 | 3.10 | 2.39 |
+| Zorah 0.015 | Still | 6.34 | 3.76 | 3.89 |
+| Zorah 0.015 | Moving | 3.77 | 3.76 | 2.31 |
+
+At rest, rotating 4+8 matched or beat fixed 16+16 for the wider penumbra on this metric. Frame-to-frame fluctuations were higher. For example, the RMS change in stationary Zorah error at size 0.015 was 1.22 versus 0.84. Moving views consistently favoured 16+16. Rotating only the filter in the wider test reduced moving error to 2.99 on Caldera and 3.66 on Zorah, still above 16+16. Rotation remains optional. These separate runs had substantial GPU clock variation and should only be used for quality comparisons.
+
+### Filter cost
+
+Chrome 159, WebGPU on M3 Max, 1280×720 output. Caldera used a 4096 MiB pool. Zorah used a 0.6 scale with chunks 003 and 004. At each of 120 positions on each route, the camera stayed fixed while all three filters rendered, cycling through all six orders. One switch frame per filter was discarded. Values are median paired changes in GPU frame time relative to the tent at the same pose. The sun used size 0.00465 and falloff 1.
+
+| Route | 4 blocker / 8 filter | 16 blocker / 16 filter |
+|---|---:|---:|
+| Caldera close | +0.29 ms | +1.58 ms |
+| Caldera aerial | +0.14 ms | +0.15 ms |
+| Zorah courtyard | +0.44 ms | +1.19 ms |
+| Zorah distant | +0.07 ms | +0.13 ms |
+
+The distant Zorah route covers little geometry. Courtyard timings varied widely. The 95th percentile frame times were 28.05, 30.42 and 33.39 ms for tent, 4/8 and 16/16 respectively. These timings cover warm shader variants and exclude first compilation.
 
 ## Camera range measurements
 

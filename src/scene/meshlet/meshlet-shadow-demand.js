@@ -7,8 +7,9 @@ import { FramePass } from '../../platform/graphics/frame-pass.js';
 import { Shader } from '../../platform/graphics/shader.js';
 import { StorageBuffer } from '../../platform/graphics/storage-buffer.js';
 import { WebgpuReadbackPool } from '../../platform/graphics/webgpu/webgpu-readback-pool.js';
+import { Light } from '../light.js';
 import { SHADOW_RASTER } from './constants.js';
-import { MeshletShadowCache, shadowLevelCount, SHADOW_LEVELS, SHADOW_PAGES, SHADOW_PITCH } from './meshlet-shadow-cache.js';
+import { MeshletShadowCache, shadowLevelCount, SHADOW_INTERIOR, SHADOW_LEVELS, SHADOW_PAGES, SHADOW_PITCH } from './meshlet-shadow-cache.js';
 import { MeshletShadowProbe } from './meshlet-shadow-probe.js';
 import { meshletShadowDemandWGSL } from './shaders/meshlet-shadow-demand-wgsl.js';
 import { MAX_SHADOW_REFRESHES } from './shaders/meshlet-shadow-probe-wgsl.js';
@@ -45,6 +46,11 @@ class MeshletShadowDemand extends FramePass {
 
     settings = new Float32Array(4);
 
+    // Requested during fog frameUpdate and consumed once by the receiver pass.
+    fogDistance = 0;
+
+    fogParams = new Float32Array(4);
+
     pending = 0;
 
     head = 0;
@@ -78,7 +84,7 @@ class MeshletShadowDemand extends FramePass {
     /**
      * @param {GraphicsDevice} device - WebGPU device.
      * @param {Camera} camera - Perspective camera.
-     * @param {GraphNode} sun - Directional light node.
+     * @param {Light|GraphNode} sun - Directional light with its shadow settings, or a node for the default tent filter.
      * @param {number} distance - Optional receiver limit in metres. Zero follows the camera far plane.
      * @param {number} [slots] - Physical fine slots.
      * @param {number} [updates] - Refresh budget per frame.
@@ -93,7 +99,7 @@ class MeshletShadowDemand extends FramePass {
         super(device);
         this.name = 'MeshletShadowDemand';
         this.camera = camera;
-        this.sun = sun;
+        this.sun = sun instanceof Light ? sun._node : sun;
         this.distance = distance;
         this.pitch = pitch;
         if (probeCasters === 'virtual') slots = Math.min(slots, SHADOW_RASTER.MAX_SLOTS);
@@ -108,9 +114,10 @@ class MeshletShadowDemand extends FramePass {
         this.histogram = new StorageBuffer(device, (SHADOW_PAGES + 1) * 4, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
         this.compute.setParameter('histogram', this.histogram);
         this.pool = new WebgpuReadbackPool(/** @type {WebgpuGraphicsDevice} */ (device));
-        this.casters = probeCasters ? new MeshletShadowProbe(device, sun, this.pool, probeCasters, this.cache) : null;
+        this.casters = probeCasters ? new MeshletShadowProbe(device, this.sun, this.pool, probeCasters, this.cache) : null;
+        if (this.casters?.virtual && sun instanceof Light) this.casters.virtual.light = sun;
         this.queue = Array.from({ length: 4 }, () => ({
-            counts: new Uint32Array(SHADOW_PAGES + 1), x: 0, y: 0, origin: new Vec3(), ready: false, failed: false
+            counts: new Uint32Array(SHADOW_PAGES + 1), x: 0, y: 0, fog: false, origin: new Vec3(), ready: false, failed: false
         }));
     }
 
@@ -125,6 +132,8 @@ class MeshletShadowDemand extends FramePass {
     }
 
     execute() {
+        const fogDistance = this.fogDistance;
+        this.fogDistance = 0;
         if (this.casters?.virtual && !this.casters.virtual.enabled) return;
         const { camera, compute, histogram, queue } = this;
         const frame = /** @type {FramePass & {sceneDepthTexture?: Texture}} */ (camera.framePasses[0]);
@@ -153,6 +162,18 @@ class MeshletShadowDemand extends FramePass {
             virtual.settings[1] = this.settings[1];
             virtual.settings[3] = this.settings[2];
         }
+        // The projected ray length cannot exceed the march distance. Bound the radius in
+        // pages even when the fog reaches the sky, leaving most slots for surface receivers.
+        const fog = this.fogParams;
+        fog[0] = Math.min(fogDistance, this.settings[1]);
+        if (fog[0] > 0) {
+            const radius = Math.min(9, Math.sqrt(this.cache.capacity) * 0.4);
+            const scale = fog[0] / (radius * SHADOW_INTERIOR * SHADOW_PITCH);
+            fog[1] = Math.min(SHADOW_LEVELS - 1, Math.ceil(Math.log2(Math.max(1, scale))));
+            fog[2] = 1 / camera.projectionMatrix.data[0];
+            fog[3] = 1 / camera.projectionMatrix.data[5];
+        }
+        compute.setParameter('fogParams', fog);
         compute.setParameter('receiverDepth', depth);
         compute.setParameter('rayX', this.rayX);
         compute.setParameter('rayY', this.rayY);
@@ -163,6 +184,7 @@ class MeshletShadowDemand extends FramePass {
 
         const slot = queue[(this.head + this.pending++) % queue.length];
         if (this.casters) slot.origin.copy(camera.node.getPosition());
+        slot.fog = fog[0] > 0;
         slot.x = this.rayX[3];
         slot.y = this.rayY[3];
         this.pool.read(histogram, 0, histogram.byteSize, slot.counts).then(() => {
@@ -188,7 +210,7 @@ class MeshletShadowDemand extends FramePass {
                 this.skipped++;
                 continue;
             }
-            cache.update(sample.counts, sample.x, sample.y);
+            cache.update(sample.counts, sample.x, sample.y, sample.fog);
             this.casters?.enqueue(cache, sample.origin);
             this.samples++;
             this.totalPages += cache.pages;

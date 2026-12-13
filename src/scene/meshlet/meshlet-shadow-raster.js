@@ -38,6 +38,9 @@ const primitive = { type: PRIMITIVE_TRIANGLES, base: 0, count: 0, indexed: true 
 class MeshletShadowRaster extends RenderPass {
     depthAxis = new Float32Array(4);
 
+    // Signed near corner of the caster bounds and light-space depth span for PCSS.
+    casterBounds = new Float32Array(4);
+
     dynamic = new DynamicBindGroup();
 
     entries = new Map();
@@ -168,6 +171,8 @@ class MeshletShadowRaster extends RenderPass {
 
         // Fit a common light-space depth range so depth from different worlds composes.
         const d = probe.direction;
+        const bounds = this.casterBounds;
+        bounds.fill(Infinity);
         let near = Infinity;
         let far = -Infinity;
         for (const entry of active) {
@@ -175,9 +180,13 @@ class MeshletShadowRaster extends RenderPass {
             const z = box.center.dot(d);
             const h = box.halfExtents;
             const r = Math.abs(d.x) * h.x + Math.abs(d.y) * h.y + Math.abs(d.z) * h.z + 1;
+            bounds[0] = Math.min(bounds[0], Math.sign(d.x) * box.center.x - h.x);
+            bounds[1] = Math.min(bounds[1], Math.sign(d.y) * box.center.y - h.y);
+            bounds[2] = Math.min(bounds[2], Math.sign(d.z) * box.center.z - h.z);
             near = Math.min(near, z - r);
             far = Math.max(far, z + r);
         }
+        bounds[3] = far - near;
         const scale = 1 / (far - near);
         this.depthAxis[0] = d.x * scale;
         this.depthAxis[1] = d.y * scale;

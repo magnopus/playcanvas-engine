@@ -1748,6 +1748,36 @@ describe('FramePassCameraFrame', function () {
             expect(fogPass().localPass.scenePass).to.equal(framePass.scenePass);
         });
 
+        it('only requests virtual fog pages for the matching sun and camera', function () {
+            cameraFrame.update();
+            const pass = fogPass();
+            const light = cameraFrame.volumetricFog.light.light;
+            const virtual = { enabled: true, light };
+            const demand = { casters: { virtual }, camera: cameraFrame.cameraComponent.camera, fogDistance: 0 };
+            app.renderer.meshletDirector = { shadowDemand: demand };
+            try {
+                pass.frameUpdate();
+                expect(pass.fogPass.virtualDemand).to.equal(demand);
+                expect(demand.fogDistance).to.equal(pass.maxDistance);
+                expect(pass.fogPass.lightRenderData).to.equal(null);
+                demand.fogDistance = 0;
+                virtual.enabled = false;
+                pass.frameUpdate();
+                expect(pass.fogPass.virtualDemand).to.equal(null);
+                virtual.enabled = true;
+                virtual.light = null;
+                pass.frameUpdate();
+                expect(pass.fogPass.virtualDemand).to.equal(null);
+                virtual.light = light;
+                demand.camera = null;
+                pass.frameUpdate();
+                expect(pass.fogPass.virtualDemand).to.equal(null);
+                expect(demand.fogDistance).to.equal(0);
+            } finally {
+                app.renderer.meshletDirector = null;
+            }
+        });
+
         it('cycles its noise pattern over the frames while TAA is enabled', function () {
             cameraFrame.update();
             const framePass = cameraFrame.renderPassCamera;

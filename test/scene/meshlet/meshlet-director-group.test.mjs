@@ -2,16 +2,20 @@ import { expect } from 'chai';
 
 import { dressComputeDevice, makeMeshletResource } from './meshlet-test-utils.mjs';
 import { Mat4 } from '../../../src/core/math/mat4.js';
+import { Vec3 } from '../../../src/core/math/vec3.js';
 import { RenderTarget } from '../../../src/platform/graphics/render-target.js';
 import { Texture } from '../../../src/platform/graphics/texture.js';
 import { WebgpuReadbackPool } from '../../../src/platform/graphics/webgpu/webgpu-readback-pool.js';
 import { Camera } from '../../../src/scene/camera.js';
-import { LAYERID_WORLD } from '../../../src/scene/constants.js';
+import { LAYERID_WORLD, SHADOW_PCF3_32F, SHADOW_PCSS_32F } from '../../../src/scene/constants.js';
 import { GraphNode } from '../../../src/scene/graph-node.js';
+import { Light } from '../../../src/scene/light.js';
+import { StandardMaterial } from '../../../src/scene/materials/standard-material.js';
 import { MESHLET_BUCKET_COUNT, MESHLET_COUNTER, MESHLET_COUNTER_U32S, SHADOW_PROBE_COUNTER, SHADOW_RASTER as R } from '../../../src/scene/meshlet/constants.js';
 import { MeshletDirectorGroup } from '../../../src/scene/meshlet/meshlet-director-group.js';
 import { MESHLET_DIRECTOR_SETTINGS } from '../../../src/scene/meshlet/meshlet-director.js';
 import { MeshletShadowDemand } from '../../../src/scene/meshlet/meshlet-shadow-demand.js';
+import { MeshletVirtualShadow } from '../../../src/scene/meshlet/meshlet-virtual-shadow.js';
 import { createApp } from '../../app.mjs';
 import { jsdomSetup, jsdomTeardown } from '../../jsdom.mjs';
 
@@ -213,10 +217,30 @@ describe('MeshletDirectorGroup', function () {
         depth.destroy();
     });
 
+    it('limits fog demand to the shadow range and consumes it for just one frame', function () {
+        const camera = cameraComponent.camera;
+        const demand = new MeshletShadowDemand(device, camera, new GraphNode(), 65, 512, 32, 1, 'virtual');
+        group.shadowDemand = demand;
+        const depth = new Texture(device, { width: 1280, height: 720 });
+        camera.framePasses = [{ sceneDepthTexture: depth }];
+        camera.farClip = 100;
+        demand.fogDistance = 250;
+        demand.execute();
+        expect(demand.fogParams[0]).to.equal(65);
+        expect(demand.fogParams[1]).to.equal(2);
+        demand.execute();
+        expect(demand.fogParams[0]).to.equal(0);
+        depth.destroy();
+    });
+
     it('tracks the camera far plane and shares active levels with virtual lighting', function () {
         const camera = cameraComponent.camera;
-        const demand = new MeshletShadowDemand(device, camera, new GraphNode(), 0, 512, 32, 1, 'virtual');
+        const light = new Light(device, true);
+        light._node = new GraphNode();
+        const demand = new MeshletShadowDemand(device, camera, light, 0, 512, 32, 1, 'virtual');
         group.shadowDemand = demand;
+        expect(demand.sun).to.equal(light._node);
+        expect(demand.casters.virtual.light).to.equal(light);
         const depth = new Texture(device, { width: 1280, height: 720 });
         camera.framePasses = [{ sceneDepthTexture: depth }];
         camera.farClip = 1000;
@@ -235,6 +259,50 @@ describe('MeshletDirectorGroup', function () {
         expect(virtual.settings[1]).to.equal(300);
         expect(virtual.settings[3]).to.be.below(levels);
         depth.destroy();
+        light.destroy();
+    });
+
+    it('switches virtual PCSS on the light without invalidating resident pages', function () {
+        device.textureFloatFilterable = true;
+        const light = new Light(device, true);
+        const probe = {
+            sun: new GraphNode(), right: new Float32Array(3), up: new Float32Array(3), direction: new Vec3()
+        };
+        const virtual = new MeshletVirtualShadow(device, { casterBounds: new Float32Array(4) }, { reset() {} });
+        virtual.light = light;
+        const material = new StandardMaterial();
+        virtual.update(probe, []);
+        virtual.bind(material, probe);
+        const epoch = virtual.settings[2];
+        expect(material.getDefine('MESHLET_VIRTUAL_PCSS')).to.equal(false);
+        light.shadowType = SHADOW_PCSS_32F;
+        virtual.update(probe, []);
+        expect(material.getDefine('MESHLET_VIRTUAL_PCSS')).to.equal(true);
+        expect(material.getDefine('MESHLET_PCSS_TEMPORAL')).to.equal(false);
+        virtual.temporal = true;
+        expect(material.getDefine('MESHLET_PCSS_TEMPORAL')).to.equal(true);
+        const added = new StandardMaterial();
+        virtual.bind(added, probe);
+        expect(added.getDefine('MESHLET_PCSS_TEMPORAL')).to.equal(true);
+        virtual.temporal = false;
+        expect(added.getDefine('MESHLET_PCSS_TEMPORAL')).to.equal(false);
+        expect(material.getDefine('MESHLET_PCSS_TEMPORAL')).to.equal(false);
+        const params = material.getParameter('virtualSoftParams').data;
+        light.shadowSamples = 8;
+        light.shadowBlockerSamples = 4;
+        light.penumbraSize = 0.125;
+        light.penumbraFalloff = 2;
+        expect([...params]).to.deep.equal([8, 4, 0.125, 2]);
+        light.shadowBlockerSamples = 0;
+        expect(params[1]).to.equal(0);
+        light.shadowType = SHADOW_PCF3_32F;
+        virtual.update(probe, []);
+        expect(material.getDefine('MESHLET_VIRTUAL_PCSS')).to.equal(false);
+        expect(virtual.settings[2]).to.equal(epoch);
+        virtual.destroy();
+        added.destroy();
+        material.destroy();
+        light.destroy();
     });
 
     it('replays receiver readbacks in order and skips failed samples', function () {

@@ -43,6 +43,7 @@ import {
     SSAOTYPE_COMBINE,
     SSAOTYPE_LIGHTING,
     SSAOTYPE_NONE,
+    SHADOW_PCSS_32F,
     ScriptComponentSystem,
     StandardMaterial,
     TONEMAP_ACES2,
@@ -182,6 +183,15 @@ light.addComponent('light', {
 });
 light.setEulerAngles(50, 35, 0);
 app.root.addChild(light);
+const sunLight = light.light;
+if (params.get('pcss') === '1') {
+    sunLight.shadowType = SHADOW_PCSS_32F;
+    // Angular radius of the sun in radians for linear contact hardening.
+    sunLight.penumbraSize = Math.max(0, Number(params.get('penumbra') ?? 0.00465) || 0);
+    sunLight.penumbraFalloff = Math.max(1, Number(params.get('falloff')) || 1);
+    sunLight.shadowBlockerSamples = Math.min(64, Math.max(0, Number(params.get('blockers') ?? 16) | 0));
+    sunLight.shadowSamples = Math.min(64, Math.max(1, Number(params.get('samples') ?? 16) | 0));
+}
 
 // The meshlet page pass supplies sun visibility. Keep conventional shadow maps disabled.
 const shadowGroup = app.systems.meshlet.group;
@@ -212,7 +222,7 @@ const diagnostic = casterMode === 'levels' || casterMode === 'compare' || caster
 const probeCasters = diagnostic || (params.get('shadowDemand') === '1' ? false : 'virtual');
 const shadowDemand = (probeCasters || params.get('shadowDemand') === '1') && device.isWebGPU
     ? new MeshletShadowDemand(
-        device, camera.camera.camera, light, Number(params.get('shadowdist')) || 0,
+        device, camera.camera.camera, sunLight.light, Number(params.get('shadowdist')) || 0,
         params.get('shadowSlots') === '192' ? 192 : 512,
         params.get('shadowUpdates') === '64' ? 64 : 32,
         params.get('shadowPitch') === '2' ? 2 : 1,
@@ -221,7 +231,10 @@ const shadowDemand = (probeCasters || params.get('shadowDemand') === '1') && dev
     : null;
 if (shadowDemand) {
     app.systems.meshlet.group.shadowDemand = shadowDemand;
-    if (shadowDemand.casters?.virtual) shadowDemand.casters.virtual.enabled = params.get('shadows') !== '0';
+    if (shadowDemand.casters?.virtual) {
+        shadowDemand.casters.virtual.enabled = params.get('shadows') !== '0';
+        shadowDemand.casters.virtual.temporal = params.get('pcssTemporal') === '1';
+    }
 }
 
 const cameraFrame = new CameraFrame(app, camera.camera);
@@ -261,7 +274,7 @@ if (params.get('sky') === 'procedural') {
 app.scene.ambientLight = new Color(0, 0, 0);
 cameraFrame.rendering.toneMapping = TONEMAP_ACES2;
 // TAA and SSAO in combine mode, with the same settings as meshlet-zorah. ?ssao=0 turns it off.
-cameraFrame.taa.enabled = true;
+cameraFrame.taa.enabled = params.get('taa') !== '0';
 const ssaoOn = params.get('ssao') !== '0';
 Object.assign(cameraFrame.ssao, {
     type: ssaoOn ? SSAOTYPE_COMBINE : SSAOTYPE_NONE,
@@ -269,7 +282,7 @@ Object.assign(cameraFrame.ssao, {
     intensity: 0.6,
     power: 1.5,
     // a new sampling pattern each frame, which TAA averages away
-    randomize: true,
+    randomize: cameraFrame.taa.enabled,
     samples: 16,
     scale: 1
 });

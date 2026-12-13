@@ -6,6 +6,9 @@ const SHADOW_INTERIOR = 124;
 const SHADOW_PITCH = 1 / 64;
 const SHADOW_PLANE = SHADOW_GRID * SHADOW_GRID;
 const SHADOW_PAGES = SHADOW_PLANE * SHADOW_LEVELS;
+// A fog hit can coincide with any number of surface pixels in the same histogram bin.
+const SHADOW_FOG_BIT = 0x80000000;
+const PIXEL_MASK = SHADOW_FOG_BIT - 1;
 
 // The eye can be anywhere inside its tile. Leave one tile for snapping on the positive edge.
 const WINDOW_RADIUS = (SHADOW_GRID / 2 - 1) * SHADOW_INTERIOR * SHADOW_PITCH;
@@ -91,7 +94,7 @@ class MeshletShadowCache {
 
     byAge = (a, b) => this.last[a] - this.last[b];
 
-    byCoverage = (a, b) => this.counts[b] - this.counts[a];
+    byCoverage = (a, b) => (this.counts[b] & PIXEL_MASK) - (this.counts[a] & PIXEL_MASK);
 
     /**
      * @param {number} capacity - Fine tile slots.
@@ -156,8 +159,9 @@ class MeshletShadowCache {
      * @param {Uint32Array} counts - Pixel counts in wrapped page order.
      * @param {number} cx - Camera light-space X.
      * @param {number} cy - Camera light-space Y.
+     * @param {boolean} [fog] - The histogram includes volume requests.
      */
-    update(counts, cx, cy) {
+    update(counts, cx, cy, fog = false) {
         const { x, y, last, resident, candidates, cold, levels, pixels } = this;
         const frame = ++this.frame;
         this.counts = counts;
@@ -166,6 +170,14 @@ class MeshletShadowCache {
         this.reuseGap = 0;
         this.receivers = this.fallback = counts[SHADOW_PAGES];
         this.pages = 0;
+        // A previously admitted fog-only tile must not pin the last slot when a visible
+        // surface needs it. Limit volume requests before classifying cold residents.
+        let spare = this.capacity;
+        if (fog) {
+            for (let i = 0; i < SHADOW_PAGES && spare > 0; i++) {
+                if (counts[i] & PIXEL_MASK) spare--;
+            }
+        }
         let missing = 0;
         let unused = 0;
         let dirtyCount = 0;
@@ -176,8 +188,9 @@ class MeshletShadowCache {
             levels[level] = pixels[level] = 0;
             for (let index = 0; index < SHADOW_PLANE; index++) {
                 const id = level * SHADOW_PLANE + index;
-                const count = counts[id];
-                if (!count && !resident[id]) continue;
+                const request = counts[id];
+                if (!request && !resident[id]) continue;
+                const count = request & PIXEL_MASK;
 
                 // A window shift can map a completely different signed world tile to this bin.
                 const tx = left + ((index - left) & (SHADOW_GRID - 1));
@@ -188,10 +201,11 @@ class MeshletShadowCache {
                     x[id] = tx;
                     y[id] = ty;
                 }
-                if (!count) {
+                if (!request || (!count && spare === 0)) {
                     if (resident[id]) cold[unused++] = id;
                     continue;
                 }
+                if (!count) spare--;
                 levels[level]++;
                 pixels[level] += count;
                 this.pages++;
@@ -245,4 +259,4 @@ class MeshletShadowCache {
     }
 }
 
-export { MeshletShadowCache, shadowLevelCount, SHADOW_GRID, SHADOW_INTERIOR, SHADOW_LEVELS, SHADOW_PAGES, SHADOW_PITCH, SHADOW_PLANE };
+export { MeshletShadowCache, shadowLevelCount, SHADOW_FOG_BIT, SHADOW_GRID, SHADOW_INTERIOR, SHADOW_LEVELS, SHADOW_PAGES, SHADOW_PITCH, SHADOW_PLANE };

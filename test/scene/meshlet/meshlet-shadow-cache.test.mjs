@@ -1,7 +1,7 @@
 import { expect } from 'chai';
 
 import {
-    MeshletShadowCache, shadowLevelCount, SHADOW_GRID, SHADOW_INTERIOR, SHADOW_LEVELS, SHADOW_PAGES, SHADOW_PITCH, SHADOW_PLANE
+    MeshletShadowCache, shadowLevelCount, SHADOW_FOG_BIT, SHADOW_GRID, SHADOW_INTERIOR, SHADOW_LEVELS, SHADOW_PAGES, SHADOW_PITCH, SHADOW_PLANE
 } from '../../../src/scene/meshlet/meshlet-shadow-cache.js';
 
 describe('MeshletShadowCache', function () {
@@ -16,6 +16,25 @@ describe('MeshletShadowCache', function () {
         expect(radius).to.be.at.least(120000);
         expect(radius / 2).to.be.below(120000);
         expect(shadowLevelCount(1e9, 1, 1)).to.equal(SHADOW_LEVELS);
+    });
+
+    it('uses spare slots for fog without inflating pixel counts or displacing surfaces', function () {
+        const cache = new MeshletShadowCache(2, 1);
+        const counts = new Uint32Array(SHADOW_PAGES + 1);
+        counts[0] = SHADOW_FOG_BIT;
+        counts[1] = SHADOW_FOG_BIT + 5;
+        cache.update(counts, 0, 0, true);
+        expect(cache).to.include({ receivers: 5, fallback: 5, pages: 2 });
+        expect(cache.resident[1]).to.equal(1);
+        cache.update(counts, 0, 0, true);
+        expect(cache.resident[0]).to.equal(1);
+        counts[2] = 1;
+        cache.update(counts, 0, 0, true);
+        expect(cache.resident[0]).to.equal(0);
+        expect(cache.resident[2]).to.equal(1);
+        expect(cache).to.include({ receivers: 6, fallback: 1, pages: 2 });
+        cache.update(counts, 0, 0, true);
+        expect(cache.updates).to.equal(0);
     });
 
     it('reports fallback before refresh, favours coverage and keeps levels distinct', function () {

@@ -37,6 +37,7 @@ import {
     MeshletShadowDemand,
     Quat,
     RenderComponentSystem,
+    SHADOW_PCSS_32F,
     ScriptComponentSystem,
     StandardMaterial,
     TEXTURETYPE_RGBP,
@@ -310,8 +311,17 @@ sun.addComponent('light', {
 });
 sun.setEulerAngles(55, 25, 0);
 app.root.addChild(sun);
+const sunLight = sun.light;
+if (virtualSun && params.get('pcss') === '1') {
+    sunLight.shadowType = SHADOW_PCSS_32F;
+    // Angular radius of the sun in radians for linear contact hardening.
+    sunLight.penumbraSize = Math.max(0, Number(params.get('penumbra') ?? 0.00465) || 0);
+    sunLight.penumbraFalloff = Math.max(1, Number(params.get('falloff')) || 1);
+    sunLight.shadowBlockerSamples = Math.min(64, Math.max(0, Number(params.get('blockers') ?? 16) | 0));
+    sunLight.shadowSamples = Math.min(64, Math.max(1, Number(params.get('samples') ?? 16) | 0));
+}
 
-const demand = virtualSun ? new MeshletShadowDemand(device, camera.camera.camera, sun, 0, 512, 32, 1, 'virtual') : null;
+const demand = virtualSun ? new MeshletShadowDemand(device, camera.camera.camera, sunLight.light, 0, 512, 32, 1, 'virtual') : null;
 if (demand) app.systems.meshlet.group.shadowDemand = demand;
 
 // Both two-phase occlusion and virtual receiver marking use CameraFrame's scene depth.

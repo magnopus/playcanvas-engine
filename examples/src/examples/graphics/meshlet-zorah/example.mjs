@@ -57,6 +57,7 @@ import {
     RESOLUTION_AUTO,
     SSAOTYPE_COMBINE,
     SSAOTYPE_NONE,
+    SHADOW_PCSS_32F,
     ScriptComponentSystem,
     TEXTURELOCK_READ,
     TEXTURETYPE_RGBE,
@@ -502,6 +503,15 @@ sun.addComponent('light', {
 // a directional light shines down its local -Y, so +Y points at the sun
 sun.setRotation(sun.getRotation().setFromDirections(Vec3.UP, SUN.toSun));
 app.root.addChild(sun);
+const sunLight = sun.light;
+if (params.get('pcss') === '1') {
+    sunLight.shadowType = SHADOW_PCSS_32F;
+    // Angular radius of the sun in radians for linear contact hardening.
+    sunLight.penumbraSize = Math.max(0, Number(params.get('penumbra') ?? 0.00465) || 0);
+    sunLight.penumbraFalloff = Math.max(1, Number(params.get('falloff')) || 1);
+    sunLight.shadowBlockerSamples = Math.min(64, Math.max(0, Number(params.get('blockers') ?? 16) | 0));
+    sunLight.shadowSamples = Math.min(64, Math.max(1, Number(params.get('samples') ?? 16) | 0));
+}
 
 const camera = new Entity('Camera');
 camera.addComponent('camera', {
@@ -544,7 +554,7 @@ const diagnostic = casterMode === 'levels' || casterMode === 'compare' || caster
 const probeCasters = diagnostic || (params.get('shadowDemand') === '1' ? false : 'virtual');
 const shadowDemand = (probeCasters || params.get('shadowDemand') === '1') && device.isWebGPU
     ? new MeshletShadowDemand(
-        device, camera.camera.camera, sun, Number(params.get('shadowdist')) || 0,
+        device, camera.camera.camera, sunLight.light, Number(params.get('shadowdist')) || 0,
         params.get('shadowSlots') === '192' ? 192 : 512,
         params.get('shadowUpdates') === '64' ? 64 : 32,
         params.get('shadowPitch') === '2' ? 2 : 1,
@@ -553,7 +563,10 @@ const shadowDemand = (probeCasters || params.get('shadowDemand') === '1') && dev
     : null;
 if (shadowDemand) {
     app.systems.meshlet.group.shadowDemand = shadowDemand;
-    if (shadowDemand.casters?.virtual) shadowDemand.casters.virtual.enabled = params.get('shadows') !== '0';
+    if (shadowDemand.casters?.virtual) {
+        shadowDemand.casters.virtual.enabled = params.get('shadows') !== '0';
+        shadowDemand.casters.virtual.temporal = params.get('pcssTemporal') === '1';
+    }
 }
 
 const cameraFrame = new CameraFrame(app, camera.camera);

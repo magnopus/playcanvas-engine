@@ -288,13 +288,19 @@ class FramePassVolumetricFog extends FramePass {
 
         const { light, fogPass, localPass } = this;
         const camera = this.cameraComponent.camera;
-        const scene = this.cameraComponent.system.app.scene;
+        const { scene, renderer } = this.cameraComponent.system.app;
 
         // shadow sampling variant - only used when the shadow map already exists, as for a newly
         // enabled light the shadow map is created by the shadow rendering later in the frame
         let shadows = false;
         let lightRenderData = null;
-        if (light && light.castShadows && light.shadowIntensity > 0) {
+        const demand = renderer.meshletDirector?.shadowDemand;
+        const virtual = demand?.casters?.virtual;
+        fogPass.virtualDemand = null;
+        if (light && light.shadowIntensity > 0 && virtual?.enabled && virtual.light === light && demand.camera === camera) {
+            demand.fogDistance = this.maxDistance;
+            fogPass.virtualDemand = demand;
+        } else if (light && light.castShadows && light.shadowIntensity > 0) {
             // a light with shadow bounds renders one shadow for all cameras
             lightRenderData = light.getRenderData(light.shadowBounds ? null : camera, 0);
             shadows = !!lightRenderData.shadowBuffer;

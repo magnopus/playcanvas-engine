@@ -1,5 +1,5 @@
 // Soft directional shadows PCSS - with and without blocker search.
-export default /* wgsl */`
+export const pcssCommon = /* wgsl */`
 
 fn fractSinRand(uv: vec2f) -> f32 {
     let PI: f32 = 3.141592653589793;
@@ -36,6 +36,14 @@ fn generateDiskSample(data: ptr<function, VogelDiskData>) -> vec2f {
     return offset;
 }
 
+fn pcssPenumbra(distance: f32, depthRange: f32, size: f32, falloff: f32) -> f32 {
+    let t = clamp(distance / depthRange, 0.0, 1.0);
+    return (1.0 - pow(1.0 - t, falloff)) * size * depthRange;
+}
+`;
+
+export default /* wgsl */`
+${pcssCommon}
 fn PCSSFindBlocker(shadowMap: texture_2d<f32>, shadowMapSampler: sampler, avgBlockerDepth: ptr<function, f32>, numBlockers: ptr<function, i32>,
     shadowCoords: vec2f, z: f32, shadowBlockerSamples: i32, searchWidthUv: f32, randomSeed: f32) {
 
@@ -115,9 +123,7 @@ fn PCSSDirectional(shadowMap: texture_2d<f32>, shadowMapSampler: sampler, shadow
         // makes the softening climb faster (so the same blocker distance produces a wider penumbra).
         // falloff=1 is the linear baseline.
         let worldDist: f32 = max((receiverDepth - avgBlockerDepth) * depthRange, 0.0);
-        let t: f32 = clamp(worldDist / depthRange, 0.0, 1.0);
-        let shape: f32 = 1.0 - pow(1.0 - t, penumbraFalloff);
-        let penumbraWorld: f32 = shape * penumbraSize * depthRange;
+        let penumbraWorld = pcssPenumbra(worldDist, depthRange, penumbraSize, penumbraFalloff);
         filterRadius = penumbraWorld / worldPerUv;
 
     } else {

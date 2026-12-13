@@ -2,9 +2,14 @@ import { Compute } from '../../platform/graphics/compute.js';
 import { FILTER_NEAREST, PIXELFORMAT_R32F, SHADERLANGUAGE_WGSL } from '../../platform/graphics/constants.js';
 import { Shader } from '../../platform/graphics/shader.js';
 import { Texture } from '../../platform/graphics/texture.js';
+import { SHADOW_PCSS_32F } from '../constants.js';
 import lightingPS from '../shader-lib/wgsl/chunks/lit/frag/lighting/lighting.js';
 import { SHADOW_RASTER as R } from './constants.js';
 import { HEIGHT, WIDTH, publishShadowWGSL, virtualShadowWGSL } from './shaders/meshlet-virtual-shadow-wgsl.js';
+
+/**
+ * @import { Light } from '../light.js'
+ */
 
 /**
  * Persistent physical pages for a single camera and directional sun. The cache reserves
@@ -17,6 +22,31 @@ class MeshletVirtualShadow {
 
     direction = new Float32Array(3);
 
+    /** @type {Light|null} */
+    light = null;
+
+    pcss = false;
+
+    _temporal = false;
+
+    /**
+     * Rotate PCSS disks with camera jitter. Enable when the camera resolves temporal history.
+     *
+     * @type {boolean}
+     */
+    set temporal(value) {
+        if (this._temporal === value) return;
+        this._temporal = value;
+        for (const material of this.materials) {
+            material.setDefine('MESHLET_PCSS_TEMPORAL', value);
+            material.update();
+        }
+    }
+
+    get temporal() {
+        return this._temporal;
+    }
+
     worlds = new Map();
 
     materials = new Set();
@@ -25,6 +55,7 @@ class MeshletVirtualShadow {
 
     constructor(device, raster, cache) {
         this.cache = cache;
+        this.casterBounds = raster.casterBounds;
         this.atlas = new Texture(device, {
             name: 'MeshletVirtualDepth',
             width: WIDTH,
@@ -60,6 +91,12 @@ class MeshletVirtualShadow {
         this.materials.add(material);
         material.getShaderChunks('wgsl').set('lightingPS', virtualShadowWGSL + lightingPS);
         material.setDefine('MESHLET_VIRTUAL_SHADOW', true);
+        material.setDefine('MESHLET_VIRTUAL_PCSS', this.pcss);
+        material.setDefine('MESHLET_PCSS_TEMPORAL', this.temporal);
+        if (this.light) {
+            material.setParameter('virtualSoftParams', this.light._softShadowParams);
+            material.setParameter('virtualCasterBounds', this.casterBounds);
+        }
         material.setParameter('virtualDepth', this.atlas);
         material.setParameter('virtualSettings', this.settings);
         material.setParameter('virtualRight', probe.right);
@@ -69,6 +106,15 @@ class MeshletVirtualShadow {
     }
 
     update(probe, directors) {
+        const pcss = this.light?.shadowType === SHADOW_PCSS_32F;
+        if (this.pcss !== pcss) {
+            this.pcss = pcss;
+            // Filtering changes only the receiver. Keep the published depths intact.
+            for (const material of this.materials) {
+                material.setDefine('MESHLET_VIRTUAL_PCSS', pcss);
+                material.update();
+            }
+        }
         let invalidate = false;
         const sun = probe.sun;
         const right = sun.right;

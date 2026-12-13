@@ -16,7 +16,7 @@ docs-scripts
 examples/.cert
 examples/dist
 examples/node_modules
-# local meshlet bakes (see examples/assets/meshlets/README.md); only the bunny is committed.
+# local meshlet bakes (see examples/assets/meshlets/README.md); the bunny and water park ship with the examples.
 # No trailing slash where the bake folder is often a symlink to another disk.
 examples/assets/meshlets/_pre-sloppy/
 examples/assets/meshlets/bistro*

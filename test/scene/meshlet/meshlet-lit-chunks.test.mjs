@@ -30,6 +30,16 @@ const ENGINE_SLOTS = [
 
 describe('litEngine* chunk hooks', function () {
 
+    it('only rotates virtual PCSS disks for the temporal shader variant', function () {
+        const pcss = `#define MESHLET_VIRTUAL_PCSS\n${virtualShadowWGSL}`;
+        expect(Preprocessor.run(pcss)).not.to.include('blueNoiseJitter');
+        expect(Preprocessor.run(`#define MESHLET_PCSS_TEMPORAL\n${virtualShadowWGSL}`)).not.to.include('blueNoiseJitter');
+        const rotated = Preprocessor.run(`#define MESHLET_PCSS_TEMPORAL\n${pcss}`);
+        expect(rotated).to.include('uniform.blueNoiseJitter.xy');
+        expect(rotated).to.include('prepareDiskConstants(&disk, blockers, seeds.x)');
+        expect(rotated).to.include('prepareDiskConstants(&disk, samples, seeds.y)');
+    });
+
     it('exist in the WGSL collection as empty chunks', function () {
         for (const slot of ENGINE_SLOTS) {
             expect(shaderChunksWGSL[slot], slot).to.equal('');

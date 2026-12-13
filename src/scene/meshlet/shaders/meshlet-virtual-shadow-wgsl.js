@@ -1,3 +1,4 @@
+import { pcssCommon } from '../../shader-lib/wgsl/chunks/lit/frag/lighting/shadowSoft.js';
 import { SHADOW_RASTER as R } from '../constants.js';
 import { SHADOW_GRID, SHADOW_INTERIOR, SHADOW_PAGES, SHADOW_PITCH, SHADOW_PLANE } from '../meshlet-shadow-cache.js';
 import { MAX_SHADOW_REFRESHES } from './meshlet-shadow-probe-wgsl.js';
@@ -57,14 +58,118 @@ const publishShadowWGSL = /* wgsl */ `
     }
 `;
 
-const virtualShadowWGSL = /* wgsl */ `
+const virtualLookupWGSL = /* wgsl */ `
     ${addressing}
     var virtualDepth: texture_2d<uff>;
-    var virtualDepth_sampler: sampler;
     uniform virtualRight: vec3f;
     uniform virtualUp: vec3f;
-    uniform virtualDirection: vec3f;
     uniform virtualSettings: vec4f;
+
+    fn virtualSlot(tile: vec2f, l: u32) -> i32 {
+        let wrapped = vec2u(vec2i(tile) & vec2i(${SHADOW_GRID - 1}));
+        let id = l * ${SHADOW_PLANE}u + wrapped.y * ${SHADOW_GRID}u + wrapped.x;
+        let entry = u32(textureLoad(virtualDepth, virtualTable(id), 0).x);
+        if (entry == 0u) { return -1; }
+        let slot = entry - 1u;
+        let key = virtualKey(slot);
+        // Validate both directions. A physical eviction can leave an old pointer,
+        // and a rolling window can alias a different signed world coordinate.
+        if (textureLoad(virtualDepth, key, 0).x != tile.x ||
+            textureLoad(virtualDepth, key + vec2i(1, 0), 0).x != tile.y ||
+            textureLoad(virtualDepth, key + vec2i(2, 0), 0).x != f32(id) ||
+            textureLoad(virtualDepth, key + vec2i(3, 0), 0).x != uniform.virtualSettings.z) { return -1; }
+        return i32(slot);
+    }
+`;
+
+const virtualShadowWGSL = /* wgsl */ `
+    ${virtualLookupWGSL}
+    var virtualDepth_sampler: sampler;
+    uniform virtualDirection: vec3f;
+
+    #ifdef MESHLET_VIRTUAL_PCSS
+        #ifndef SHADOW_KIND_PCSS
+            ${pcssCommon}
+        #endif
+        #ifdef MESHLET_PCSS_TEMPORAL
+            uniform blueNoiseJitter: vec4f;
+        #endif
+        uniform virtualSoftParams: vec4f;
+        uniform virtualCasterBounds: vec4f;
+
+        // Texel coordinates include the raster guard. Resolve a neighbour only when
+        // a tap actually escapes that guard. A missing page contributes no weight.
+        fn virtualTap(origin: vec2i, tile: vec2f, l: u32, pixel: vec2i, receiver: f32) -> vec2f {
+            var address = origin + pixel;
+            if (any(vec2u(pixel) >= vec2u(${R.TILE}u))) {
+                let stepTile = vec2i(floor((vec2f(pixel) - ${(R.TILE - SHADOW_INTERIOR) / 2}.0) / ${SHADOW_INTERIOR}.0));
+                let other = virtualSlot(tile + vec2f(stepTile) * vec2f(1.0, -1.0), l);
+                if (other < 0) { return vec2f(0.0); }
+                address = virtualTileOrigin(u32(other)) + pixel - stepTile * ${SHADOW_INTERIOR};
+            }
+            return vec2f(receiver - textureLoad(virtualDepth, address, 0).x, 1.0);
+        }
+
+        fn virtualPCSS(world: vec3f, origin: vec2i, tile: vec2f, l: u32, texel: vec2f, pitch: f32,
+                       slope: vec2f, z: f32) -> f32 {
+            let params = uniform.virtualSoftParams;
+            let samples = max(i32(params.x), 1);
+            let blockers = i32(params.y);
+            // The view supplies zero jitter without TAA. Rotate independently to
+            // avoid probing and filtering along the same spokes every frame.
+            var seeds = vec2f(fractSinRand(pcPosition.xy));
+            #ifdef MESHLET_PCSS_TEMPORAL
+                seeds = fract(seeds + uniform.blueNoiseJitter.xy);
+            #endif
+            var disk: VogelDiskData;
+            // Bound the footprint in texels. A full-world blocker search would
+            // skip nearby occluders and touch many unrelated virtual pages.
+            var radius = params.z / pitch;
+            if (blockers > 0) {
+                let bounds = uniform.virtualCasterBounds;
+                let range = bounds.w;
+                let search = min(radius * range, 6.0);
+                // Bound the path towards the sun by the nearest box face. Expand
+                // by the search disk plus the half-diagonal of a rounded texel.
+                let dir = uniform.virtualDirection;
+                let margin = pitch * (search + 0.71);
+                let travel = (sign(dir) * world - bounds.xyz + margin) / max(abs(dir), vec3f(1e-8));
+                let limit = min(travel.x, min(travel.y, travel.z));
+                if (pcssPenumbra(limit, range, params.z, params.w) <= 1.5 * pitch) { return -1.0; }
+                prepareDiskConstants(&disk, blockers, seeds.x);
+                var sum = 0.0;
+                var count = 0.0;
+                for (var i = 0; i < blockers; i++) {
+                    // Include the centre so thin contact shadows survive a sparse search.
+                    let offset = select(generateDiskSample(&disk) * search, vec2f(0.0), i == 0);
+                    let pixel = vec2i(floor(texel + offset + 0.5));
+                    let receiver = z + min(dot(vec2f(pixel) - texel, slope), 0.0) * pitch;
+                    let delta = virtualTap(origin, tile, l, pixel, receiver).x;
+                    if (delta > 0.0) {
+                        sum += delta;
+                        count += 1.0;
+                    }
+                }
+                if (count == 0.0) { return -1.0; }
+                radius = pcssPenumbra(sum / count, range, params.z, params.w) / pitch;
+            }
+
+            // Use the existing subtexel tent for contact shadows.
+            if (radius <= 1.5) { return -1.0; }
+            radius = min(radius, 12.0);
+            prepareDiskConstants(&disk, samples, seeds.y);
+            var lit = 0.0;
+            var weight = 0.0;
+            for (var i = 0; i < samples; i++) {
+                let pixel = vec2i(floor(texel + generateDiskSample(&disk) * radius + 0.5));
+                let receiver = z + min(dot(vec2f(pixel) - texel, slope), 0.0) * pitch;
+                let tap = virtualTap(origin, tile, l, pixel, receiver);
+                lit += select(0.0, tap.y, tap.x <= 0.0);
+                weight += tap.y;
+            }
+            return select(-1.0, lit / max(weight, 1.0), weight > 0.0);
+        }
+    #endif
 
     // A separable 1:2:1 tent with subtexel interpolation. Its four samples
     // along each axis fit the two guard texels even at a page boundary.
@@ -84,18 +189,9 @@ const virtualShadowWGSL = /* wgsl */ `
             let pitch = ${SHADOW_PITCH} * f32(1u << l);
             let width = pitch * ${SHADOW_INTERIOR}.0;
             let tile = floor(xy / width);
-            let wrapped = vec2u(vec2i(tile) & vec2i(${SHADOW_GRID - 1}));
-            let id = l * ${SHADOW_PLANE}u + wrapped.y * ${SHADOW_GRID}u + wrapped.x;
-            let entry = u32(textureLoad(virtualDepth, virtualTable(id), 0).x);
-            if (entry == 0u) { continue; }
-            let slot = entry - 1u;
-            let key = virtualKey(slot);
-            // Validate both directions. A physical eviction can leave an old pointer,
-            // and a rolling window can alias a different signed world coordinate.
-            if (textureLoad(virtualDepth, key, 0).x != tile.x ||
-                textureLoad(virtualDepth, key + vec2i(1, 0), 0).x != tile.y ||
-                textureLoad(virtualDepth, key + vec2i(2, 0), 0).x != f32(id) ||
-                textureLoad(virtualDepth, key + vec2i(3, 0), 0).x != settings.z) { continue; }
+            let slotIndex = virtualSlot(tile, l);
+            if (slotIndex < 0) { continue; }
+            let slot = u32(slotIndex);
             let center = (tile + 0.5) * width;
             let texel = (xy - center) * vec2f(1.0, -1.0) / pitch + ${R.TILE / 2 - 0.5};
             let base = virtualTileOrigin(slot) + vec2i(clamp(floor(texel), vec2f(1.0), vec2f(${R.TILE - 3}.0)));
@@ -110,6 +206,10 @@ const virtualShadowWGSL = /* wgsl */ `
             // On retreat the camera can simplify before the cached caster does.
             // Account for the receiver's own error as well as the caster offset.
             let z = dot(world, uniform.virtualDirection) - meshletReceiverError() - 0.65 * pitch;
+            #ifdef MESHLET_VIRTUAL_PCSS
+                let soft = virtualPCSS(world, virtualTileOrigin(slot), tile, l, texel, pitch, slope, z);
+                if (soft >= 0.0) { return soft; }
+            #endif
             // A gather centred on the corner between four texels returns them
             // bottom-left first, then counterclockwise in texture coordinates.
             let invSize = 1.0 / vec2f(textureDimensions(virtualDepth));
@@ -132,4 +232,4 @@ const virtualShadowWGSL = /* wgsl */ `
     }
 `;
 
-export { WIDTH, HEIGHT, publishShadowWGSL, virtualShadowWGSL };
+export { WIDTH, HEIGHT, publishShadowWGSL, virtualLookupWGSL, virtualShadowWGSL };
