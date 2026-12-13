@@ -33,6 +33,7 @@ import {
     math,
     MESHLET_COLOR_MODE,
     MeshletComponentSystem,
+    MeshletShadowDemand,
     OpfsByteStore,
     Mouse,
     RenderComponentSystem,
@@ -176,27 +177,16 @@ const light = new Entity('Sun');
 light.addComponent('light', {
     type: 'directional',
     color: new Color(1, 0.96, 0.9),
-    intensity: 2
+    intensity: 2,
+    castShadows: false
 });
 light.setEulerAngles(50, 35, 0);
 app.root.addChild(light);
 
-// ?shadows=1: the sun casts four cascaded shadows over the island, meshlets included.
-// ?cascadeIntervals=1,1,2,2 (the default) refreshes the two far cascades on alternate frames
-if (params.get('shadows') === '1') {
-    app.systems.meshlet.shadows = true;
-    light.light.castShadows = true;
-    light.light.numCascades = 4;
-    light.light.shadowResolution = 2048;
-    light.light.shadowDistance = 1500;
-    const intervals = (params.get('cascadeIntervals') ?? '1,1,2,2').split(',').map(Number);
-    light.light.cascadeUpdateIntervals = intervals.some((v) => v > 1) ? intervals : null;
-    // ?shadowLod=<multiplier on the LOD error threshold for casters> (4) and
-    // ?shadowRootMin=<screen px below which an instance casts no meshlet shadow> (2)
-    const group = app.systems.meshlet.group;
-    if (group && params.get('shadowLod')) group.shadowThresholdScale = Number(params.get('shadowLod'));
-    if (group && params.get('shadowRootMin')) group.shadowRootMinPixels = Number(params.get('shadowRootMin'));
-}
+// The meshlet page pass supplies sun visibility. Keep conventional shadow maps disabled.
+const shadowGroup = app.systems.meshlet.group;
+if (shadowGroup && params.get('shadowLod')) shadowGroup.shadowThresholdScale = Number(params.get('shadowLod'));
+if (shadowGroup && params.get('shadowRootMin')) shadowGroup.shadowRootMinPixels = Number(params.get('shadowRootMin'));
 
 const camera = new Entity('Camera');
 camera.addComponent('camera', {
@@ -214,6 +204,26 @@ Object.assign(cc, {
 });
 
 // CameraFrame supplies the scene-depth attachment the two-phase occlusion reads
+// Virtual lighting is the default. Explicit diagnostic modes isolate the earlier passes.
+const casterMode = params.get('shadowCasters');
+const diagnostic = casterMode === 'levels' || casterMode === 'compare' || casterMode === 'bounds' || casterMode === 'levelBounds' ||
+    casterMode === 'raster' || casterMode === 'rasterSphere'
+    ? casterMode : casterMode === '1';
+const probeCasters = diagnostic || (params.get('shadowDemand') === '1' ? false : 'virtual');
+const shadowDemand = (probeCasters || params.get('shadowDemand') === '1') && device.isWebGPU
+    ? new MeshletShadowDemand(
+        device, camera.camera.camera, light, Number(params.get('shadowdist')) || 0,
+        params.get('shadowSlots') === '192' ? 192 : 512,
+        params.get('shadowUpdates') === '64' ? 64 : 32,
+        params.get('shadowPitch') === '2' ? 2 : 1,
+        probeCasters
+    )
+    : null;
+if (shadowDemand) {
+    app.systems.meshlet.group.shadowDemand = shadowDemand;
+    if (shadowDemand.casters?.virtual) shadowDemand.casters.virtual.enabled = params.get('shadows') !== '0';
+}
+
 const cameraFrame = new CameraFrame(app, camera.camera);
 cameraFrame.rendering.samples = 1;
 cameraFrame.bloom.enabled = false;
@@ -502,9 +512,10 @@ app.on('framerender', () => {
     }
     if (demand && ++statFrames % 30 === 0) {
         const worlds = directors.length > 1 ? ` (${directors.length} worlds)` : '';
+        const shadowStats = shadowDemand ? ` | ${shadowDemand.label}` : '';
         data.set(
             'data.stats',
-            `${meshlets} meshlets, cut ${(indices / 3e6).toFixed(2)}M tris, ${resident}/${pages} pages${worlds}`
+            `${meshlets} meshlets, cut ${(indices / 3e6).toFixed(2)}M tris, ${resident}/${pages} pages${worlds}${shadowStats}`
         );
     }
 });

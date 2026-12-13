@@ -38,14 +38,40 @@ const SHADERS = {
  * @ignore
  */
 class MeshletCullShaders {
+    /** @type {Shader|null} - Paired sphere overlap on the same cut as the projected pass. */
+    sphereReference = null;
+
     /**
      * @param {GraphicsDevice} device - The graphics device.
+     * @param {string} [probe] - Optional dirty-tile test for count-only shadow traversal.
+     * @param {string} [bounds] - Optional projected bounds test paired with a sphere reference.
+     * @param {string} [mask] - Optional raster page mask and cost bindings.
      */
-    constructor(device) {
+    constructor(device, probe = '', bounds = '', mask = '') {
+        this.countOnly = !!probe;
+        const cdefines = probe ? new Map([['MESHLET_SHADOW_PROBE', '1']]) : undefined;
+        const cincludes = probe ? new Map([['shadowProbeCS', probe]]) : undefined;
+        if (bounds && cincludes) cincludes.set('shadowBoundsCS', bounds);
+        this.raster = !!mask;
+        if (mask) {
+            cdefines?.set('MESHLET_SHADOW_RASTER', '1');
+            cincludes?.set('shadowMaskCS', mask);
+        }
+        if (bounds && !mask) {
+            this.sphereReference = new Shader(device, {
+                name: 'MeshletSphereReference',
+                shaderLanguage: SHADERLANGUAGE_WGSL,
+                cdefines: new Map(cdefines).set('MESHLET_SPHERE_REFERENCE', '1'),
+                cincludes,
+                cshader: meshletCullWGSL
+            });
+        }
         for (const [name, code] of Object.entries(SHADERS)) {
             this[name] = new Shader(device, {
                 name: `Meshlet${name[0].toUpperCase()}${name.slice(1)}`,
                 shaderLanguage: SHADERLANGUAGE_WGSL,
+                cdefines: bounds && name === 'meshletCull' ? new Map(cdefines).set('MESHLET_SHADOW_BOUNDS', '1') : cdefines,
+                cincludes,
                 cshader: code
             });
         }
@@ -61,6 +87,8 @@ class MeshletCullShaders {
             this[name]?.destroy();
             this[name] = null;
         }
+        this.sphereReference?.destroy();
+        this.sphereReference = null;
         this.dummyHzb?.destroy();
         this.dummyHzb = null;
     }

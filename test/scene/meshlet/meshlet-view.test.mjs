@@ -5,7 +5,7 @@ import { Vec3 } from '../../../src/core/math/vec3.js';
 import { BoundingBox } from '../../../src/core/shape/bounding-box.js';
 import { BUFFERUSAGE_COPY_SRC } from '../../../src/platform/graphics/constants.js';
 import {
-    MESHLET_BUCKET_COUNT, MESHLET_COUNTER, MESHLET_COUNTER_U32S, MESHLET_VISIBLE_CELLS_BASE, RECORD_U32S, ROOT_LIST_U32S
+    CUT_BUDGET, MESHLET_BUCKET_COUNT, MESHLET_COUNTER, MESHLET_COUNTER_U32S, MESHLET_VISIBLE_CELLS_BASE, RECORD_U32S, ROOT_LIST_U32S
 } from '../../../src/scene/meshlet/constants.js';
 import { MeshletCullShaders } from '../../../src/scene/meshlet/meshlet-cull-shaders.js';
 import { MeshletShadowView } from '../../../src/scene/meshlet/meshlet-shadow-view.js';
@@ -177,6 +177,19 @@ describe('MeshletView', function () {
         expect(view.shrinkIndexBuffer(demand, target)).to.equal(false);
         expect(view.shrinkIndexBuffer(demand, target)).to.equal(true);
         expect(view.indexCapacity, 'max(target, world initial)').to.deep.equal([300, 60, 30]);
+        view.destroy();
+    });
+
+    it('grows a shadow bucket when refunds hide a failed reservation', async function () {
+        const view = makeView({ singlePhase: true, castShadow: true });
+        const data = counters([100, 10, 10], 10);
+        data[CUT_BUDGET.OVERFLOW_BASE] = 340;
+        view.readbackPool.read = () => Promise.resolve(data);
+        view.monitorIndexDemand();
+        await Promise.resolve();
+        expect(view.lastDemand.indices).to.deep.equal([340, 10, 10]);
+        view.applyPendingGrowth();
+        expect(view.indexCapacity[0]).to.be.at.least(340);
         view.destroy();
     });
 

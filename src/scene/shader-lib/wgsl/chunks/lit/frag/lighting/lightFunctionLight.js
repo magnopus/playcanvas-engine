@@ -21,6 +21,11 @@ fn evaluateLight{i}(
 
         dLightDirNormW = uniform.light{i}_direction;
         dAtten = 1.0;
+        #ifdef MESHLET_VIRTUAL_SHADOW
+            if (dot(uniform.light{i}_direction, uniform.virtualDirection) > 0.99999) {
+                dAtten = virtualShadow(vPositionW, 1.0 / pcPosition.w);
+            }
+        #endif
 
     #else // omni or spot light
 

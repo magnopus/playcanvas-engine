@@ -13,6 +13,8 @@ import { buildMeshletLitChunks } from '../../../src/scene/meshlet/shaders/meshle
 import {
     meshletDecodeOct16WGSL, meshletDecodeTangentWGSL, meshletFetchVertexWGSL, meshletNormalMatrixWGSL
 } from '../../../src/scene/meshlet/shaders/meshlet-page-wgsl.js';
+import { shadowDepthVS } from '../../../src/scene/meshlet/shaders/meshlet-shadow-raster-wgsl.js';
+import { virtualShadowWGSL } from '../../../src/scene/meshlet/shaders/meshlet-virtual-shadow-wgsl.js';
 import litMainPS from '../../../src/scene/shader-lib/wgsl/chunks/lit/frag/litMain.js';
 import litForwardMainPS from '../../../src/scene/shader-lib/wgsl/chunks/lit/frag/pass-forward/litForwardMain.js';
 import litOtherMainPS from '../../../src/scene/shader-lib/wgsl/chunks/lit/frag/pass-other/litOtherMain.js';
@@ -76,6 +78,58 @@ describe('buildMeshletLitChunks', function () {
                 expect(text.replace(/\/\/[^\n]*/g, ''), `${JSON.stringify(options)} ${name}`).to.not.match(/\$\{|undefined|NaN/);
             }
         }
+    });
+
+    it('accounts for independent caster and receiver cuts in virtual shadow depth', function () {
+        const chunks = buildMeshletLitChunks(textured);
+        expect(meshletFetchVertexWGSL).to.include('meshletClusterError(v.mref) * objectData[v.instance].maxScale');
+        expect(chunks.litEngineMainStartVS).to.include('meshletShadowOffset(meshletFetched)');
+        expect(shadowDepthVS).to.include('dot(p, uniform.shadowZ) + meshletShadowOffset(v) * length(uniform.shadowZ.xyz)');
+
+        // Only virtual lighting needs the receiver error. It is constant over a cluster.
+        for (const source of [chunks.litEngineDeclarationVS, chunks.litEngineDeclarationPS]) {
+            expect(Preprocessor.run(source)).not.to.include('vMeshletShadowError');
+            expect(Preprocessor.run(`#define MESHLET_VIRTUAL_SHADOW\n${source}`)).to.include('varying @interpolate(flat) vMeshletShadowError: f32');
+        }
+        expect(chunks.litEngineMainEndVS).to.include('output.vMeshletShadowError = meshletShadowOffset(meshletFetched)');
+        expect(virtualShadowWGSL).to.include('dot(world, uniform.virtualDirection) - meshletReceiverError()');
+    });
+
+    it('shares the flat material word without weakening the receiver bias or aliasing rows', function () {
+        for (const [materialRows, mask] of [[1, 0], [2, 1], [257, 511], [65536, 65535]]) {
+            const chunks = buildMeshletLitChunks({ ...textured, materialRows });
+            const virtual = source => Preprocessor.run(`#define MESHLET_VIRTUAL_SHADOW\n${source}`);
+            const vs = virtual(chunks.litEngineMainEndVS);
+            const ps = virtual(chunks.litEngineDeclarationPS);
+            expect(virtual(chunks.litEngineDeclarationVS)).not.to.include('vMeshletShadowError');
+            expect(ps).not.to.include('vMeshletShadowError');
+            expect(vs).to.include(`dMeshletMatRow | ((errorBits + ${mask}u) & ~${mask}u)`);
+            expect(ps).to.include(`bitcast<f32>(vMeshletMatRow & ~${mask}u)`);
+            expect(Preprocessor.run(chunks.litEngineMainEndVS)).not.to.include('errorBits');
+            for (const source of Object.values(chunks)) {
+                expect(source).not.to.match(/(?:materialTable|meshletSlotDesc)\[vMeshletMatRow/);
+            }
+            expect(ps).to.include(`meshletSlotDesc[(vMeshletMatRow & ${mask}u) *`);
+            expect(chunks.opacityPS).to.include(`materialTable[(vMeshletMatRow & ${mask}u)]`);
+
+            const value = new Float32Array(1);
+            const bits = new Uint32Array(value.buffer);
+            for (const error of [0, 1e-8, 0.001, 0.99999, 1, 12.34, 1e6]) {
+                value[0] = error;
+                const original = value[0];
+                const word = (materialRows - 1) | ((bits[0] + mask) & ~mask);
+                expect(word & mask).to.equal(materialRows - 1);
+                bits[0] = word & ~mask;
+                expect(value[0]).to.be.within(original, original * (1 + 1 / 128));
+            }
+        }
+    });
+
+    it('keeps full row and error varyings for more than 65536 material rows', function () {
+        const chunks = buildMeshletLitChunks({ ...textured, materialRows: 65537 });
+        expect(chunks.litEngineMainEndVS).to.include('output.vMeshletShadowError = meshletShadowOffset(meshletFetched)');
+        expect(chunks.litEngineDeclarationPS).to.include('return vMeshletShadowError;');
+        expect(chunks.opacityPS).to.include('materialTable[vMeshletMatRow]');
     });
 
     it('samples explicit resident levels and blends across the fine-tail boundary', function () {

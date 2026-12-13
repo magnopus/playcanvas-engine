@@ -438,7 +438,46 @@ export const CUT_BUDGET = {
     INDICES_BASE: 31,     // indices charged per bucket (MESHLET_BUCKET_COUNT words)
     RECORDS: 34,          // records charged
     REJECTED_RECORDS: 35, // records of roots and refinements that did not fit (still demand)
-    QUEUE: 36             // cut queue entries admitted roots have claimed
+    QUEUE: 36,            // cut queue entries admitted roots have claimed
+    OVERFLOW_BASE: 37     // largest failed index reservation end per bucket, before refunds
+};
+
+// The count-only caster chain never emits draw records or indices. Reuse those counters
+// in its private view so the ordinary cull buffer and its readback layout stay unchanged.
+export const SHADOW_PROBE_COUNTER = {
+    MESHLETS: MESHLET_COUNTER.RECORDS,
+    COPIES: MESHLET_COUNTER.CURSOR_BASE,
+    TRIANGLES: MESHLET_COUNTER.CURSOR_BASE + 1,
+    EMITTED: MESHLET_COUNTER.CURSOR_BASE + 2,
+    PER_LEVEL: MESHLET_COUNTER.COMMITTED_BASE,
+    // Extra counters for the paired sphere pass. DEMAND_BASE is live during traversal.
+    SPHERE_TRIANGLES: MESHLET_COUNTER.COMMITTED_BASE + 1,
+    SPHERE_EMITTED: MESHLET_COUNTER.COMMITTED_BASE + 2,
+    SPHERE_PER_LEVEL: MESHLET_COUNTER.RENDERED
+};
+
+/**
+ * Shared depth probe allocation. The header is copied back once per receiver batch.
+ * Four words per tile follow it (copies, triangles, next index, first index of this world).
+ * The index cursors are one-based so zero means the tile was rejected.
+ *
+ * @ignore
+ */
+export const SHADOW_RASTER = {
+    PAGES: 0,
+    COPIES: 1,
+    TRIANGLES: 2,
+    INDICES: 3,
+    DEPTH_SAMPLES: 4,
+    STRAY_SAMPLES: 5,
+    MAX_SLOTS: 512,
+    ADMITTED_MASK: 6,  // two words, one bit per scheduled page
+    HEADER_WORDS: 8,
+    PAGE_WORDS: 4,
+    MAX_COPIES: 1 << 16,
+    MAX_TRIANGLES: 1 << 22,
+    GRID: 8,
+    TILE: 128
 };
 
 /**

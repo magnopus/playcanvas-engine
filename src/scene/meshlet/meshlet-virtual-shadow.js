@@ -1,0 +1,136 @@
+import { Compute } from '../../platform/graphics/compute.js';
+import { FILTER_NEAREST, PIXELFORMAT_R32F, SHADERLANGUAGE_WGSL } from '../../platform/graphics/constants.js';
+import { Shader } from '../../platform/graphics/shader.js';
+import { Texture } from '../../platform/graphics/texture.js';
+import lightingPS from '../shader-lib/wgsl/chunks/lit/frag/lighting/lighting.js';
+import { SHADOW_RASTER as R } from './constants.js';
+import { HEIGHT, WIDTH, publishShadowWGSL, virtualShadowWGSL } from './shaders/meshlet-virtual-shadow-wgsl.js';
+
+/**
+ * Persistent physical pages for a single camera and directional sun. The cache reserves
+ * slots before dispatch. Only the GPU can make a reservation visible to lighting.
+ *
+ * @ignore
+ */
+class MeshletVirtualShadow {
+    settings = new Float32Array([1, 0, 1, 1]);
+
+    direction = new Float32Array(3);
+
+    worlds = new Map();
+
+    materials = new Set();
+
+    quiet = 0;
+
+    constructor(device, raster, cache) {
+        this.cache = cache;
+        this.atlas = new Texture(device, {
+            name: 'MeshletVirtualDepth',
+            width: WIDTH,
+            height: HEIGHT,
+            format: PIXELFORMAT_R32F,
+            storage: true,
+            mipmaps: false,
+            minFilter: FILTER_NEAREST,
+            magFilter: FILTER_NEAREST
+        });
+        this.shader = new Shader(device, {
+            name: 'MeshletPublishPages', cshader: publishShadowWGSL, shaderLanguage: SHADERLANGUAGE_WGSL
+        });
+        this.compute = new Compute(device, this.shader);
+        this.compute.setParameter('shadowState', raster.state);
+        this.compute.setParameter('shadowDepth', raster.depth);
+        this.compute.setParameter('shadowZ', raster.depthAxis);
+        this.compute.setParameter('virtualOutput', this.atlas);
+        this.chain = [this.compute];
+    }
+
+    set enabled(value) {
+        // A positive value also bounds the lighting shader's fallback search.
+        this.settings[3] = value ? Math.max(this.settings[3], 1) : 0;
+    }
+
+    get enabled() {
+        return this.settings[3] !== 0;
+    }
+
+    bind(material, probe) {
+        if (this.materials.has(material)) return;
+        this.materials.add(material);
+        material.getShaderChunks('wgsl').set('lightingPS', virtualShadowWGSL + lightingPS);
+        material.setDefine('MESHLET_VIRTUAL_SHADOW', true);
+        material.setParameter('virtualDepth', this.atlas);
+        material.setParameter('virtualSettings', this.settings);
+        material.setParameter('virtualRight', probe.right);
+        material.setParameter('virtualUp', probe.up);
+        material.setParameter('virtualDirection', this.direction);
+        material.update();
+    }
+
+    update(probe, directors) {
+        let invalidate = false;
+        const sun = probe.sun;
+        const right = sun.right;
+        const up = sun.forward;
+        for (let i = 0; i < 3; i++) {
+            const axis = 'xyz'[i];
+            if (probe.right[i] !== Math.fround(right[axis]) || probe.up[i] !== Math.fround(up[axis])) invalidate = true;
+        }
+        right.toArray(probe.right);
+        up.toArray(probe.up);
+        probe.direction.copy(sun.up).mulScalar(-1).toArray(this.direction);
+        for (const [director, state] of this.worlds) {
+            if (director.world !== state.world || !directors.includes(director)) {
+                this.worlds.delete(director);
+                for (const material of state.materials) this.materials.delete(material);
+                invalidate = true;
+            }
+        }
+        for (const director of directors) {
+            const world = director.world;
+            if (!world.finalized || !world.instanceCount) continue;
+            let state = this.worlds.get(director);
+            if (!state) {
+                state = { world, materials: world.litMaterials, caster: world.casterVersion, content: world.contentVersion };
+                this.worlds.set(director, state);
+                for (const material of state.materials) this.bind(material, probe);
+                invalidate = true;
+            }
+            if (state.caster !== world.casterVersion) {
+                state.caster = world.casterVersion;
+                invalidate = true;
+            }
+            if (state.content !== world.contentVersion) {
+                state.content = world.contentVersion;
+                this.quiet = 12;
+            }
+        }
+        // Moving casters invalidate old depths immediately. Streaming leaves a valid
+        // coarse cut, so refresh it once the burst settles without blanking the atlas.
+        if (invalidate) {
+            this.settings[2]++;
+            this.cache.reset();
+            probe.pending = 0;
+        } else if (this.quiet > 0 && --this.quiet === 0) {
+            this.cache.refresh();
+        }
+    }
+
+    publish(device, batch) {
+        this.compute.setParameter('virtualEpoch', this.settings[2]);
+        this.compute.setParameter('virtualPages[0]', batch.pages);
+        this.compute.setupDispatch(R.TILE / 8, R.TILE / 8, batch.count);
+        device.computeDispatch(this.chain, 'MeshletPublishPages');
+    }
+
+    destroy() {
+        this.materials.clear();
+        this.worlds.clear();
+        this.compute.destroy();
+        this.shader.destroy();
+        this.atlas.destroy();
+    }
+}
+
+export { MeshletVirtualShadow };

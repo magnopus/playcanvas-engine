@@ -61,13 +61,6 @@ export function Controls({ observer }) {
                     link={{ observer, path: 'data.shadows' }}
                 />
             </LabelGroup>
-            <LabelGroup text='Static shadows'>
-                <BooleanInput
-                    type='toggle'
-                    binding={new BindingTwoWay()}
-                    link={{ observer, path: 'data.staticShadows' }}
-                />
-            </LabelGroup>
             <LabelGroup text='SSAO'>
                 <BooleanInput
                     type='toggle'

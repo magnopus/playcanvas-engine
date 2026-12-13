@@ -47,6 +47,7 @@ const LIGHTMAP_NON_DIRECTIONAL_SCALE = 0.6;
 
 /**
  * @param {object} options - What the world's resources carry.
+ * @param {number} [options.materialRows] - World material table size, including unassigned rows.
  * @param {boolean} options.textures - True when streamed textures (tail arrays) exist.
  * @param {number} options.uvChannels - UV channels to thread through (0 to MESHLET_MAX_UV_CHANNELS).
  * @param {boolean} options.tangents - True when pages carry oct16+sign tangents.
@@ -60,7 +61,19 @@ const LIGHTMAP_NON_DIRECTIONAL_SCALE = 0.6;
  * @returns {object} The chunk override map for StandardMaterial.getShaderChunks('wgsl').add().
  * @ignore
  */
-function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = false, colors = false, lightmaps = false, forwardBackend = litForwardBackend, familySizes = [], familyLevels = [] } = {}) {
+function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels = 0, tangents = false, colors = false, lightmaps = false, forwardBackend = litForwardBackend, familySizes = [], familyLevels = [] } = {}) {
+
+    // Share the flat material word with the non-negative receiver error. Reserve the low bits
+    // for the row, keeping the full f32 exponent and at least seven mantissa bits. Larger
+    // tables (or an unknown size) keep the separate full-precision varying.
+    const packed = materialRows > 0 && materialRows <= 65536;
+    const rowMask = packed ? (1 << Math.ceil(Math.log2(materialRows))) - 1 : 0;
+    const row = packed ? `(vMeshletMatRow & ${rowMask}u)` : 'vMeshletMatRow';
+    const errorVarying = packed ? '' : /* wgsl */ `
+        #ifdef MESHLET_VIRTUAL_SHADOW
+            varying @interpolate(flat) vMeshletShadowError: f32;
+        #endif
+    `;
 
     // one varying + cached derivatives per channel; a slot picks its channel from its slot word
     const uvs = Array.from({ length: Math.min(uvChannels, MESHLET_MAX_UV_CHANNELS) }, (_, n) => n);
@@ -114,6 +127,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
     const litEngineDeclarationVS = /* wgsl */ `
         ${meshletStructsWGSL}
         ${lightmapped ? 'varying @interpolate(flat) vMeshletInstance: u32;' : ''}
+        ${errorVarying}
         varying @interpolate(flat) vMeshletMatRow: u32;
         var<private> dMeshletMatRow: u32;
         varying @interpolate(flat) vMeshletPickId: u32;
@@ -172,7 +186,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
         // it can only sit behind. The orthographic clip-depth gradient is the light axis.
         let meshletDepthAxis = vec3f(uniform.matrix_viewProjection[0][2], uniform.matrix_viewProjection[1][2], uniform.matrix_viewProjection[2][2]);
         let meshletAwayFromLight = normalize(meshletDepthAxis);
-        let meshletLodError = meshletClusterError(meshletFetched.mref) * objectData[meshletInstance].maxScale;
+        let meshletLodError = meshletShadowOffset(meshletFetched);
         dMeshletModelMatrix[3] = dMeshletModelMatrix[3] + vec4f(meshletAwayFromLight * meshletLodError, 0.0);
         #endif
         #endif
@@ -208,6 +222,13 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
     const litEngineMainEndVS = /* wgsl */ `
         ${lightmapped ? 'output.vMeshletInstance = meshletInstance;' : ''}
         output.vMeshletMatRow = dMeshletMatRow;
+        #ifdef MESHLET_VIRTUAL_SHADOW
+            ${packed ? /* wgsl */ `
+            // Round up before clearing the low bits so quantisation never reduces the bias.
+            let errorBits = bitcast<u32>(meshletShadowOffset(meshletFetched));
+            output.vMeshletMatRow = dMeshletMatRow | ((errorBits + ${rowMask}u) & ~${rowMask}u);
+            ` : 'output.vMeshletShadowError = meshletShadowOffset(meshletFetched);'}
+        #endif
         output.vMeshletPickId = dMeshletPickId;
         #ifdef PCOUTLINE_PASS
         output.vMeshletHovered = dMeshletHovered;
@@ -289,14 +310,21 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
         ${meshletStructsWGSL}
         ${lightmapped ? `varying @interpolate(flat) vMeshletInstance: u32;
         var<storage, read> meshletLightmaps: array<vec4f>;` : ''}
+        ${errorVarying}
         varying @interpolate(flat) vMeshletMatRow: u32;
         varying @interpolate(flat) vMeshletPickId: u32;
         ${meshletMaterialTableWGSL}
 
+        #ifdef MESHLET_VIRTUAL_SHADOW
+        fn meshletReceiverError() -> f32 {
+            return ${packed ? `bitcast<f32>(vMeshletMatRow & ~${rowMask}u)` : 'vMeshletShadowError'};
+        }
+        #endif
+
         // KHR_materials_unlit, per material record. The row is a flat varying, so the branches
         // on this are uniform across each triangle.
         fn meshletUnlit() -> bool {
-            return (materialTable[vMeshletMatRow].flags & ${MATERIAL_FLAG_UNLIT}u) != 0u;
+            return (materialTable[${row}].flags & ${MATERIAL_FLAG_UNLIT}u) != 0u;
         }
 
         // One indirect draw covers every instance in the world, so the picker's per-mesh-instance
@@ -371,7 +399,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
             }`).join('')}
 
             // KHR_texture_transform (packed f16 pairs: x = offset, y = scale; both 0 = identity)
-            let transform = materialTable[vMeshletMatRow].slotTransforms[slot];
+            let transform = materialTable[${row}].slotTransforms[slot];
             if ((transform.x | transform.y) != 0u) {
                 let transformScale = unpack2x16float(transform.y);
                 uv = uv * transformScale + unpack2x16float(transform.x);
@@ -382,7 +410,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
         }
 
         fn meshletSampleSlot(slot: u32, fallback: vec4f) -> vec4f {
-            let desc = meshletSlotDesc[vMeshletMatRow * ${MATERIAL_TEXTURE_SLOTS}u + slot];
+            let desc = meshletSlotDesc[${row} * ${MATERIAL_TEXTURE_SLOTS}u + slot];
             if ((desc.x & 0xFFFFu) == ${MATERIAL_SLOT_ABSENT}u) {
                 ${texDebug('vec3f(0.15)')}
                 return fallback;
@@ -467,7 +495,7 @@ function buildMeshletLitChunks({ textures = false, uvChannels = 0, tangents = fa
         return `meshletSampleSlot(${slot}u, ${fallback})`;
     };
     // this fragment's material record
-    const material = 'materialTable[vMeshletMatRow]';
+    const material = `materialTable[${row}]`;
 
     // base colour: factor x texture x vertex colour. A lit record shades it as albedo; an unlit
     // one emits it instead (emissivePS) and zeroes the albedo so the frontend contributes nothing

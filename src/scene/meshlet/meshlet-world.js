@@ -463,6 +463,9 @@ class MeshletWorld {
      */
     contentVersion = 0;
 
+    // Changes to caster placement or flags, independent of streaming.
+    casterVersion = 0;
+
     /**
      * Grow-only scratch for generated objectData rows (see _writeObjectRows).
      *
@@ -1475,6 +1478,7 @@ class MeshletWorld {
         // per-world chunk set: texture sampling, UV varyings and tangents compile in only when
         // the resources carry them
         const chunks = buildMeshletLitChunks({
+            materialRows: totals.totalMaterialRows,
             textures: !!textures,
             uvChannels: Math.min(totals.uvChannels, MESHLET_MAX_UV_CHANNELS),
             tangents: totals.anyTangents,
@@ -1956,6 +1960,7 @@ class MeshletWorld {
      */
     _uploadObjectRows(first, count) {
         this.contentVersion++;
+        this.casterVersion++;
         this._writeObjectRows(first, count);
     }
 

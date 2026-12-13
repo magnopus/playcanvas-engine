@@ -299,15 +299,13 @@ class MeshletDirector {
     shadowRootMinPixels = MESHLET_DIRECTOR_SETTINGS.shadowRootMinPixels;
 
     /**
-     * Index budget of a shadow face, per texel of its part of the shadow map (three indices to a
-     * triangle), or 0 for no cap. Shadow faces otherwise share whatever index budget the cameras
-     * leave, which on a large memory budget lets them refine far below the shadow map's
-     * resolution - detail it cannot show, at full raster and cull cost. Over the cap the shadow
-     * LOD controller coarsens them as for any other budget.
+     * Optional hard index cap per shadow-map texel. By default each face starts at eight
+     * indices per texel and can grow with GPU cut demand within its share of the world budget.
+     * A positive value fixes the cap. Zero uses the whole available share from the start.
      *
-     * @type {number}
+     * @type {number|null}
      */
-    shadowIndicesPerTexel = 8;
+    shadowIndicesPerTexel = null;
 
     /** @private */
     _transcode = null;

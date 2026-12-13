@@ -234,7 +234,11 @@ export const runLoadBenchmark = async ({ app, probe, params, deviceType }) => {
         const pagesFetched = directors().reduce((acc, d) => acc + (d.residency?.fetchedPages ?? 0), 0);
         const rebuildMs = probe.rebuilds.reduce((acc, r) => acc + r.ms, 0);
 
+        const demand = system.group?.shadowDemand;
+        if (demand) console.log(`Benchmark shadow demand (${demand.samples} samples) ${demand.label}`);
         const load = {
+            shadowDemand: demand?.label,
+            shadowCasters: demand?.casters?.totals,
             device: deviceType,
             pool: Number(params.get('pool')) || 2048,
             cache: params.get('cache') === '1',
@@ -295,6 +299,47 @@ export const runLoadBenchmark = async ({ app, probe, params, deviceType }) => {
                 null,
             jsHeapMB: performance.memory ? round(performance.memory.usedJSHeapSize / 1048576) : null
         };
+        // A stationary view fills its tile cache while geometry is still arriving. Replay a
+        // cold fill after settling to measure the detailed cut without changing load timings.
+        if (demand?.casters && settledAt !== null) {
+            const totals = demand.casters.totals;
+            const before = { ...totals };
+            load.shadowCasters = before;
+            const emitted = [];
+            demand.casters.onSample = n => emitted.push(n);
+            const profiler = app.graphicsDevice.gpuProfiler;
+            const startVersion = app.graphicsDevice.renderVersion;
+            let timedBatches = 0;
+            const pageTimes = { MeshletCasterTraversal: 0, MeshletPageAdmit: 0, MeshletPageEmit: 0, MeshletPageIndices: 0, MeshletPageRaster: 0 };
+            let sphereOverlapMs = 0;
+            let overlapMs = 0;
+            // Several asynchronous GPU reports can arrive between animation frames.
+            const previous = profiler?.onReport;
+            if (profiler) {
+                profiler.onReport = (version, timings) => {
+                    previous?.(version, timings);
+                    if (version <= startVersion || !timings.has('MeshletCasterOverlap')) return;
+                    timedBatches++;
+                    sphereOverlapMs += timings.get('MeshletSphereOverlap') ?? 0;
+                    for (const name in pageTimes) pageTimes[name] += timings.get(name) ?? 0;
+                    overlapMs += timings.get('MeshletCasterOverlap');
+                };
+            }
+            try {
+                demand.cache.reset();
+                const deadline = performance.now() + 3000;
+                while (totals.samples - before.samples < 30 && performance.now() < deadline) {
+                    await nextFrame(); // eslint-disable-line no-await-in-loop
+                }
+            } finally {
+                if (profiler) profiler.onReport = previous;
+                demand.casters.onSample = null;
+            }
+            const cold = { ...totals };
+            for (const key of Object.keys(cold)) cold[key] -= before[key];
+            load.coldCasters = { ...cold, emittedPeak: Math.max(0, ...emitted), timedBatches, sphereOverlapMs, overlapMs, pageTimes };
+            console.log(`Benchmark settled caster fill ${JSON.stringify(cold)}`);
+        }
         console.log(`BENCHMARK_RESULT ${JSON.stringify({ load })}`);
     } catch (err) {
         console.error(`BENCHMARK_ERROR ${err?.stack ?? err}`);

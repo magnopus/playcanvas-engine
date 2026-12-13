@@ -13,6 +13,8 @@ import * as cullWGSL from '../../../src/scene/meshlet/shaders/meshlet-cull-wgsl.
 import * as cutWGSL from '../../../src/scene/meshlet/shaders/meshlet-cut-wgsl.js';
 import * as pageWGSL from '../../../src/scene/meshlet/shaders/meshlet-page-wgsl.js';
 import * as rootWGSL from '../../../src/scene/meshlet/shaders/meshlet-root-admit-wgsl.js';
+import { meshletShadowBoundsWGSL, meshletShadowProbeWGSL } from '../../../src/scene/meshlet/shaders/meshlet-shadow-probe-wgsl.js';
+import * as rasterWGSL from '../../../src/scene/meshlet/shaders/meshlet-shadow-raster-wgsl.js';
 import { jsdomSetup, jsdomTeardown } from '../../jsdom.mjs';
 
 // The cull shaders cannot run headless, but their text is a contract with the JS that binds and
@@ -21,7 +23,7 @@ import { jsdomSetup, jsdomTeardown } from '../../jsdom.mjs';
 describe('meshlet cull shaders', function () {
 
     // every compute entry point, by export name
-    const compute = Object.fromEntries([cullWGSL, cutWGSL, rootWGSL]
+    const compute = Object.fromEntries([cullWGSL, cutWGSL, rootWGSL, rasterWGSL]
     .flatMap(module => Object.entries(module))
     .filter(([, text]) => typeof text === 'string' && text.includes('@compute')));
 
@@ -257,6 +259,21 @@ describe('meshlet cull shaders', function () {
             device.destroy();
             device = null;
             jsdomTeardown();
+        });
+
+        it('writes tile masks only on the raster paths and clears stale masks before early exits', function () {
+            for (const bounds of ['', meshletShadowBoundsWGSL]) {
+                const set = new MeshletCullShaders(device, meshletShadowProbeWGSL, bounds, rasterWGSL.shadowMaskWGSL);
+                const code = set.meshletCull.definition.cshader;
+                expect(count(code, /var<storage/g)).to.be.at.most(8);
+                expect(code).to.include('shadowMasks[selectedIndex] = vec2u(0u)');
+                expect(code.indexOf('shadowMasks[selectedIndex] = vec2u(0u)')).to.be.below(code.indexOf('let coneCutoff'));
+                expect(code).to.include('shadowMasks[selectedIndex] = hits');
+                expect(code.includes('boundsTouchTile')).to.equal(!!bounds);
+                expect(set.sphereReference).to.equal(null);
+                expect(set.cutEmit.definition.cshader).to.include('slot + emitted > uniform.recordCapacity');
+                set.destroy();
+            }
         });
 
         it('compiles every compute shader once and releases them with the placeholder HZB', function () {

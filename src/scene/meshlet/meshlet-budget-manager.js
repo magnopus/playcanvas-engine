@@ -8,6 +8,9 @@
 // that is momentarily empty can grow back without waiting for a redistribution.
 const SHARE_FLOOR_FRACTION = 0.25;
 
+// Starting allowance before a shadow face has measured its cut.
+const SHADOW_INDICES_PER_TEXEL = 8;
+
 // Occupancy camera views are budgeted at before shadow views get any index budget: under
 // indexEasedAt, so a camera that is given its full want never reads as tight.
 const CAMERA_SHARE_OCCUPANCY = 0.5;
@@ -38,15 +41,25 @@ const viewWant = (view, floor, occupancy) => Math.max(view.indexDemand() / occup
  * or 0 when that is not known yet.
  *
  * @param {MeshletShadowView} view - The shadow face.
- * @param {number} indicesPerTexel - Indices per texel, or 0 for no cap.
+ * @param {number|null} indicesPerTexel - Fixed cap per texel, null for adaptive or 0 for no cap.
  * @returns {number} The cap, in indices.
  */
 const shadowIndexCap = (view, indicesPerTexel) => {
-    if (!(indicesPerTexel > 0)) return 0;
+    if (indicesPerTexel !== null && !(indicesPerTexel > 0)) return 0;
     const resolution = view.light?._shadowResolution ?? 0;
-    const viewport = view.renderData?.shadowViewport;
-    const texels = resolution * resolution * (viewport ? viewport.z * viewport.w : 1);
-    return texels > 0 ? Math.floor(texels * indicesPerTexel) : 0;
+    // Local face viewports are fractions of the shared atlas. Match the projection's
+    // texel scale, falling back to the light resolution until a target is assigned.
+    const data = view.renderData;
+    const target = data?.shadowCamera?.renderTarget;
+    const viewport = data?.shadowViewport;
+    const texels = (target?.width ?? resolution) * (target?.height ?? resolution) *
+        (viewport ? viewport.z * viewport.w : 1);
+    if (!(texels > 0)) return 0;
+    if (indicesPerTexel !== null) return Math.floor(texels * indicesPerTexel);
+
+    // Allow the same headroom as applyPendingGrowth. Cutting it off at the texel
+    // estimate makes dense faces repeatedly race for the last few reservations.
+    return Math.max(Math.floor(texels * SHADOW_INDICES_PER_TEXEL), Math.ceil(view.indexDemand() * view.growTo));
 };
 
 /**
@@ -222,8 +235,7 @@ class MeshletBudgetManager {
      * @param {number} ceiling - The world's index ceiling.
      * @param {Map<*, MeshletView>} cameraViews - The camera views.
      * @param {MeshletShadowView[]|null} shadowViews - The shadow views.
-     * @param {number} shadowIndicesPerTexel - A shadow face's index cap per texel of its part of
-     * the shadow map, or 0 for none.
+     * @param {number|null} shadowIndicesPerTexel - Fixed cap per texel, null for adaptive or 0 for none.
      * @returns {number} Highest demand/share ratio across camera views.
      */
     distributeIndexBudget(ceiling, cameraViews, shadowViews, shadowIndicesPerTexel) {
@@ -263,8 +275,7 @@ class MeshletBudgetManager {
             v.indexShare = floor + (shadowWant > 0 ?
                 Math.floor(shadowGive * viewWant(v, floor, 1) / shadowWant) :
                 Math.floor(shadowGive / shadows.length));
-            // a face never gets more than its shadow map can resolve: what is left of a large
-            // memory budget is not a reason to draw triangles far below a texel
+            // Even an overflowing face cannot borrow from the camera or another face.
             const cap = shadowIndexCap(v, shadowIndicesPerTexel);
             if (cap > 0) v.indexShare = Math.min(v.indexShare, cap);
             this.shadowIndexRatio = Math.max(this.shadowIndexRatio, v.indexPressure());

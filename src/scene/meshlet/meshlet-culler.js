@@ -71,6 +71,8 @@ const makePassNames = suffix => ({
  * @ignore
  */
 class MeshletCuller {
+    probeReference = false;
+
     /** @type {GraphicsDevice} */
     device;
 
@@ -398,7 +400,7 @@ class MeshletCuller {
         // the phase-2 chain uses its own compute instances (sharing the shaders): uniform writes
         // land on the queue before the whole frame's command buffer, so a single instance
         // dispatched twice per frame would give both dispatches the later uniform values
-        this.meshletCullPhase2 = new Compute(device, this.meshletCull.shader, 'MeshletMeshletCullP2');
+        this.meshletCullPhase2 = new Compute(device, this.shaders.sphereReference ?? this.meshletCull.shader, 'MeshletMeshletCullP2');
         this.finalizeArgsPhase2 = new Compute(device, this.finalizeArgs.shader, 'MeshletFinalizeArgsP2');
         this.indexWritePhase2 = new Compute(device, this.indexWrite.shader, 'MeshletIndexWriteP2');
 
@@ -421,6 +423,12 @@ class MeshletCuller {
             meshletCull.setParameter('requests', world.requestsBuffer);
             meshletCull.setParameter('visBits', view.visBitsBuffer);
             meshletCull.setParameter('hzbTexture', this.dummyHzb);
+        }
+        // Count-only probes have no occlusion phase. Use its independent bindings to
+        // measure sphere overlap on the same selection, with separate pair claims.
+        if (this.shaders.raster || view.sphereBitsBuffer) {
+            if (view.sphereBitsBuffer) this.meshletCullPhase2.setParameter('visBits', view.sphereBitsBuffer);
+            this.meshletCull.setParameter('pageSizeWords', world.pageSizeBytes / 4);
         }
         this.meshletCullPhase2.setParameter('phase', 2);
 
@@ -464,6 +472,13 @@ class MeshletCuller {
         const cull = [this.meshletCull, this.finalizeArgs];
         const write = [this.indexWrite];
 
+        if (this.shaders.countOnly) {
+            this.probeChains = {
+                traversal: [...cells, ...classifyScatter, ...this.rootAdmit, ...cut, ...select],
+                overlap: [this.meshletCull],
+                sphere: this.shaders.sphereReference ? [this.meshletCullPhase2] : null
+            };
+        }
         this._chains = {
             cells,
             classifyScatter,
@@ -576,6 +591,7 @@ class MeshletCuller {
             compute.setParameter('pagePool', world.pagePool);
             compute.setParameter('meshletRecordPool', records);
         }
+        if ((this.shaders.raster || this.shaders.sphereReference) && world.pagePool) this.meshletCull.setParameter('pagePool', world.pagePool);
         this.meshletCull.setParameter('meshletRecordPool', records);
         this.meshletCullPhase2.setParameter('meshletRecordPool', records);
         this._pagePoolVersion = world.pagePoolVersion;
@@ -703,7 +719,7 @@ class MeshletCuller {
         // per-frame indirect slots
         // one draw slot per bucket per phase: [phase 1 buckets..., phase 2 buckets...]
         const drawSlots = this._drawSlots;
-        const slotCount = (view.singlePhase ? 1 : 2) * MESHLET_BUCKET_COUNT;
+        const slotCount = this.probeChains ? 0 : (view.singlePhase ? 1 : 2) * MESHLET_BUCKET_COUNT;
         drawSlots.length = slotCount;
         for (let i = 0; i < slotCount; i++) {
             drawSlots[i] = device.getIndirectDrawSlot();
@@ -714,7 +730,7 @@ class MeshletCuller {
         this._dispatchSlotRoots = device.getIndirectDispatchSlot();
         this._dispatchSlotBands = device.getIndirectDispatchSlot(MESHLET_ROOT_BANDS);
         this._dispatchSlotSelected = device.getIndirectDispatchSlot();
-        this._dispatchSlotWrite = device.getIndirectDispatchSlot();
+        this._dispatchSlotWrite = this.probeChains ? -1 : device.getIndirectDispatchSlot();
 
         this._hzbTexture = twoPhase ? hzb.texture : null;
         this.meshletCull.setParameter('hzbTexture', this._hzbTexture ?? this.dummyHzb);
@@ -745,15 +761,8 @@ class MeshletCuller {
         this.selectedArgs.setParameter('dispatchSlot', this._dispatchSlotSelected);
         this.selectedArgs.setParameter('indirectDispatch', device.indirectDispatchBuffer);
 
-        this.finalizeArgs.setParameter('indirectDraw', device.indirectDrawBuffer);
-        this.finalizeArgs.setParameter('indirectDispatch', device.indirectDispatchBuffer);
-        this.finalizeArgs.setParameter('dispatchSlot', this._dispatchSlotWrite);
-
         // phase-1 (or single-phase) chain
         this.meshletCull.setParameter('phase', twoPhase ? 1 : 0);
-        for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
-            this.finalizeArgs.setParameter(DRAW_SLOT_NAMES[b], this._drawSlots[b]);
-        }
 
         this.cutEmitArgs.setParameter('dispatchSlot', this._dispatchSlotCull);
         this.cutEmitArgs.setParameter('indirectDispatch', device.indirectDispatchBuffer);
@@ -761,6 +770,22 @@ class MeshletCuller {
         this.cutEmit.setupDispatch(MESHLET_STRIDED_GROUPS);
         this.selectedArgs.setupDispatch(1);
         this.meshletCull.setupDispatch(MESHLET_STRIDED_GROUPS);
+        if (this.probeChains) {
+            device.computeDispatch(this.probeChains.traversal, this.probeReference ? 'MeshletCombinedTraversal' : 'MeshletCasterTraversal');
+            if (this.probeChains.sphere) {
+                this.meshletCullPhase2.setupDispatch(MESHLET_STRIDED_GROUPS);
+                device.computeDispatch(this.probeChains.sphere, 'MeshletSphereOverlap');
+            }
+            device.computeDispatch(this.probeChains.overlap, this.probeReference ? 'MeshletCombinedOverlap' : 'MeshletCasterOverlap');
+            return;
+        }
+
+        this.finalizeArgs.setParameter('indirectDraw', device.indirectDrawBuffer);
+        this.finalizeArgs.setParameter('indirectDispatch', device.indirectDispatchBuffer);
+        this.finalizeArgs.setParameter('dispatchSlot', this._dispatchSlotWrite);
+        for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
+            this.finalizeArgs.setParameter(DRAW_SLOT_NAMES[b], this._drawSlots[b]);
+        }
         this.finalizeArgs.setupDispatch(1);
         this.indexWrite.setupDispatch(MESHLET_STRIDED_GROUPS);
 

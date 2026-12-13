@@ -75,8 +75,15 @@ const cutShader = entry => /* wgsl */ `
         let center = (meshletInstanceMatrix(instance) * vec4f(groupSphere.xyz, 1.0)).xyz;
         let radius = groupSphere.w * object.maxScale;
         let ortho = uniform.cullParams[${CULL_PARAMS.STREAMING}u].y;
+        #ifdef MESHLET_SHADOW_PROBE
+        // Off-tile parents may still unblock an overlapping child. Test those at the
+        // batch's finest pitch and keep the usual off-volume refund below.
+        let overlapScale = tileScale(center, radius * 1.01);
+        let scale = select(ortho, overlapScale, overlapScale > 0.0);
+        #else
         let distanceToGroup = max(distance(center, uniform.cullParams[${CULL_PARAMS.CAMERA}u].xyz) - radius, 1e-5);
         let scale = select(uniform.cullParams[${CULL_PARAMS.CAMERA}u].w / distanceToGroup, ortho, ortho > 0.0);
+        #endif
         let worldError = bitcast<f32>(cutGroups[offset + ${CUT_ROW.GROUP_ERROR}u]) * object.maxScale;
         var refine = worldError * scale > bucketLod;
         // Shadow views also refine as far as the viewing camera does. A far cascade's texel
@@ -95,7 +102,11 @@ const cutShader = entry => /* wgsl */ `
         // needs no pages, charges nothing and refunds its charged coarse members, which leave
         // the cut. The margin keeps the flag clear of any group whose children's bounds could
         // still reach the frustum.
+        #ifdef MESHLET_SHADOW_PROBE
+        if (overlapScale == 0.0) {
+        #else
         if (!meshletInCullVolume(center, radius * 1.01)) {
+        #endif
             let refundIndices = cutGroups[offset + 5u] - unchargedIndices;
             let refundRecords = cutGroups[offset + 7u] - unchargedRecords;
             atomicSub(&counters[${MESHLET_COUNTER.DEMAND_BASE}u + bucket], refundIndices);
@@ -125,6 +136,10 @@ const cutShader = entry => /* wgsl */ `
         let recordBefore = atomicAdd(&counters[${CUT_BUDGET.RECORDS}u], recordNeed);
         let indexBefore = atomicAdd(&counters[${CUT_BUDGET.INDICES_BASE}u + bucket], indexNeed);
         if (recordBefore + recordNeed > uniform.recordCapacity || indexBefore + indexNeed > capacity) {
+            // Later off-frustum refunds can hide this peak from the final demand.
+            if (indexBefore + indexNeed > capacity) {
+                atomicMax(&counters[${CUT_BUDGET.OVERFLOW_BASE}u + bucket], indexBefore + indexNeed);
+            }
             atomicSub(&counters[${CUT_BUDGET.RECORDS}u], recordNeed);
             atomicSub(&counters[${CUT_BUDGET.INDICES_BASE}u + bucket], indexNeed);
             atomicAdd(&counters[${CUT_BUDGET.REJECTED_RECORDS}u], recordNeed);
@@ -286,6 +301,11 @@ export const meshletCutEmitWGSL = /* wgsl */ `
     fn meshletItem(group: vec3u, lane: vec3u) {
         let index = meshletGroupIndex(group) * ${MESHLET_LIST_WORKGROUP}u + lane.x;
         if (index >= min(atomicLoad(&counters[${MESHLET_COUNTER.CUT_QUEUE_END}u]), uniform.queueCapacity)) { return; }
+        #ifdef MESHLET_SHADOW_RASTER
+        if (index == 0u && atomicLoad(&counters[${MESHLET_COUNTER.CUT_QUEUE_END}u]) > uniform.queueCapacity) {
+            atomicStore(&counters[${MESHLET_COUNTER.RECORD_DEMAND}u], 1u);
+        }
+        #endif
         let entry = cutQueue[index];
         if (entry.x == ${MESHLET_CUT_INVALID}u) { return; }
 
@@ -315,6 +335,11 @@ export const meshletCutEmitWGSL = /* wgsl */ `
         }
         if (emitted == 0u) { return; }
         var slot = atomicAdd(&counters[${MESHLET_COUNTER.SELECTED}u], emitted);
+        #ifdef MESHLET_SHADOW_RASTER
+        if (slot + emitted > uniform.recordCapacity) {
+            atomicStore(&counters[${MESHLET_COUNTER.RECORD_DEMAND}u], 1u);
+        }
+        #endif
         for (var k = 0u; k < count; k++) {
             let child = list + 1u + k * ${CUT_CHILD_U32S}u;
             var drawn: bool;
