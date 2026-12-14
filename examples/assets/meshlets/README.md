@@ -67,6 +67,18 @@ wet deck and gallery. Press G to compare the probe volume with uniform environme
 Use `&view=5` to open the gallery, `&gi=0` to start without probes, `&reflections=0` to disable
 the box-projected reflections, `&water=0` to drain the pool or `&fog=0` to disable scattering.
 
+Tidal requests HDR canvas output on compatible displays and uses ACES on SDR displays.
+Append `&hdr=0` to force SDR. The camcorder effect adds camera motion blur with a one-frame
+shutter, radial chromatic aberration and grain at 25 Hz. Set `&motion=0.5` for a shorter exposure
+or `&motion=1.5` for longer trails. The range is 0–2, with 1 as the default. Use `&motion=0`
+to disable blur, `&fringe=0` to disable colour separation, or `&tape=0` to disable all three.
+
+After TAA, a compute pass reprojects opaque depth to get camera motion in pixels and finds
+the longest vector per 16 × 16 tile. A second dispatch searches neighbouring tiles. During
+composition the filter uses both local and nearby motion to blur across silhouettes. The
+maximum radius is 16 pixels. Ripples and reflections have no independent velocity.
+Disabling motion skips both dispatches and the allocation of their textures.
+
 The main and reflected views share the streamed hall. Temporal PCSS and volumetric lighting
 use a single virtual shadow atlas. The sun casts no conventional shadows at runtime.
 The 20 × 9 × 34 probe grid stores two bounces of indirect lighting, including colour from the

@@ -56,6 +56,7 @@ import { CameraControls } from 'playcanvas/scripts/esm/camera-controls.mjs';
 import { ProceduralSky } from 'playcanvas/scripts/esm/sky/procedural-sky.mjs';
 import { Water } from 'playcanvas/scripts/esm/water.mjs';
 
+import { CamcorderEffect } from 'examples/assets/scripts/misc/camcorder.mjs';
 import { data, deviceType } from 'examples/context';
 
 import { runBenchmark, runLoadBenchmark, showGpuStats, startLoadProbe } from './benchmark.mjs';
@@ -240,6 +241,13 @@ if (shadowDemand) {
 const cameraFrame = new CameraFrame(app, camera.camera);
 cameraFrame.rendering.samples = 1;
 cameraFrame.bloom.enabled = false;
+// Opt in with ?motion=1 for a one-frame shutter, without the waterpark's grain or fringing.
+const blur = Number(params.get('motion')) > 0 ? new CamcorderEffect(device, camera.camera.camera, params, true) : null;
+if (blur) {
+    cameraFrame.addEffect(blur);
+    app.on('destroy', () => blur.destroy());
+    cc.moveDamping = cc.rotateDamping = cc.zoomDamping = 0.94;
+}
 cameraFrame.update();
 app.on('destroy', () => cameraFrame.destroy());
 
@@ -397,6 +405,7 @@ const frameRegion = (region) => {
         .normalize()
         .mulScalar(radius * 1.2)
         .add(center);
+    if (blur) blur.cut = true;
     cc.reset(center, position);
 };
 

@@ -19,6 +19,7 @@ import {
     CameraFrame,
     Color,
     ContainerHandler,
+    DISPLAYFORMAT_HDR,
     Entity,
     FILLMODE_FILL_WINDOW,
     JsonHandler,
@@ -37,6 +38,7 @@ import {
     SHADOW_PCSS_32F,
     SSAOTYPE_COMBINE,
     TONEMAP_ACES,
+    TONEMAP_NONE,
     ScriptComponentSystem,
     ScriptHandler,
     TEXTUREPROJECTION_EQUIRECT,
@@ -51,6 +53,7 @@ import {
 import { CameraControls } from 'playcanvas/scripts/esm/camera-controls.mjs';
 import { Water } from 'playcanvas/scripts/esm/water.mjs';
 
+import { CamcorderEffect } from 'examples/assets/scripts/misc/camcorder.mjs';
 import { deviceType } from 'examples/context';
 
 import { waterLevel } from './settings.mjs';
@@ -74,7 +77,11 @@ const assets = {
     ripples: new Asset('Ripples', 'texture', { url: './assets/textures/normal-map.png' })
 };
 
-const device = await createGraphicsDevice(canvas, { deviceTypes: [deviceType], antialias: false });
+const device = await createGraphicsDevice(canvas, {
+    deviceTypes: [deviceType],
+    antialias: false,
+    displayFormat: params.get('hdr') === '0' ? undefined : DISPLAYFORMAT_HDR
+});
 device.maxPixelRatio = Math.min(window.devicePixelRatio, 2);
 
 const createOptions = new AppOptions();
@@ -167,6 +174,10 @@ const controls = /** @type {CameraControls} */ (camera.script.create(CameraContr
 controls.moveSpeed = 4;
 controls.moveFastSpeed = 12;
 controls.moveSlowSpeed = 1;
+// Keep a little smoothing for mouse input without a long glide after release.
+controls.rotateDamping = 0.94;
+controls.moveDamping = 0.94;
+controls.zoomDamping = 0.94;
 const views = [
     [new Vec3(-5.8, 1.78, 18.4), new Vec3(0, 3.65, -3)],
     [new Vec3(8.6, 4.6, 14), new Vec3(-3, 3.7, -2)],
@@ -174,8 +185,11 @@ const views = [
     [new Vec3(-8.95, 1.48, 16), new Vec3(-7.55, 1.65, 5)],
     [new Vec3(-13, 1.68, 19), new Vec3(-12, 2, -3)]
 ];
+const camcorder = new CamcorderEffect(device, camera.camera.camera, params);
+app.on('destroy', () => camcorder.destroy());
 const selectView = (index) => {
     const [eye, target] = views[index] ?? views[0];
+    camcorder.cut = true;
     controls.reset(target, eye);
 };
 selectView(Number(params.get('view')) - 1);
@@ -236,7 +250,10 @@ demand.casters.virtual.temporal = true;
 
 const frame = new CameraFrame(app, camera.camera);
 frame.rendering.samples = 1;
-frame.rendering.toneMapping = TONEMAP_ACES;
+frame.rendering.toneMapping = device.isHdr ? TONEMAP_NONE : TONEMAP_ACES;
+if (params.get('tape') !== '0') {
+    frame.addEffect(camcorder);
+}
 frame.taa.enabled = true;
 frame.bloom.intensity = 0.035;
 frame.vignette.intensity = 0.32;
