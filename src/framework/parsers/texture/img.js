@@ -99,6 +99,8 @@ class ImgParser extends TextureParser {
             image.crossOrigin = 'use-credentials';
         } else if (crossOrigin) {
             image.crossOrigin = crossOrigin;
+        } else if (typeof http.withCredentials === 'function') {
+            image.crossOrigin = 'anonymous';
         }
 
         let retries = 0;
