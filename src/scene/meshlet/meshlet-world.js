@@ -47,7 +47,8 @@ import { MeshletTextures, MESHLET_TEX_FAMILIES } from './textures/meshlet-textur
  * @typedef {object} MeshletFetchOptions
  * @property {((uri: string) => string)|null} [resolveUrl] - Maps a manifest URI to the URL it
  * is fetched from, in place of appending it to the resource's base URL.
- * @property {RequestCredentials|null} [credentials] - Fetch credentials mode for the requests.
+ * @property {RequestCredentials|null} [credentials] - Fetch credentials mode for the requests,
+ * or null to follow the loader's default (`ResourceLoader#withCredentials`).
  * @property {string|null} [cacheVersion] - Versions the sidecars' persistent cache keys (see
  * `MeshletFetchScheduler#byteCache`); the world sets it to the resource's bake stamp.
  */
@@ -770,7 +771,8 @@ class MeshletWorld {
      * fetched from in place of appending it to the base URL - the component system passes the
      * application's URL resolver, so a host storing a package's files behind rewritten or signed
      * URLs can serve them; `credentials` is the fetch credentials mode for hosts that need
-     * cookies. Null appends the URI to the base URL and sends no credentials.
+     * cookies. Null appends the URI to the base URL and follows the loader's credentials default
+     * (`ResourceLoader#withCredentials`).
      */
     addStreamedResource(resource, transform, baseUrl, instances = null, fetchOptions = null) {
         Debug.assert(!this.finalized, 'MeshletWorld: addStreamedResource after finalize');

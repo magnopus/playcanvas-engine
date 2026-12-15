@@ -72,7 +72,7 @@ class BundleHandler extends ResourceHandler {
 
         this._fetchRetries(url.load, {
             mode: 'cors',
-            credentials: getFetchCredentials()
+            credentials: getFetchCredentials(url.load)
         }).then((res) => {
             // fetch resolves an HTTP error status rather than rejecting it. Without this the
             // error response is handed over as a successful bundle and Untar is left to read it,

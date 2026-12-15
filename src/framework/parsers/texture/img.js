@@ -93,12 +93,14 @@ class ImgParser extends TextureParser {
 
     _loadImage(url, originalUrl, crossOrigin, callback, asset) {
         const image = new Image();
-        if (http.withCredentials) {
+        if (http.resolveWithCredentials(url)) {
             // an <img> element cannot use the XHR `withCredentials` flag, so 'use-credentials' is
             // the equivalent way to send credentials with a cross-origin image request
             image.crossOrigin = 'use-credentials';
         } else if (crossOrigin) {
             image.crossOrigin = crossOrigin;
+        } else if (typeof http.withCredentials === 'function') {
+            image.crossOrigin = 'anonymous';
         }
 
         let retries = 0;

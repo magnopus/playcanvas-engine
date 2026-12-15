@@ -341,14 +341,15 @@ const createMeshlets = (device, gltf, bufferViews) => {
  * answered from {@link ResourceLoader#byteCache} like the asset's own load.
  *
  * @param {string} url - The URL.
- * @param {RequestCredentials|null} credentials - Fetch credentials mode.
+ * @param {RequestCredentials|null} credentials - Fetch credentials mode, or null for the loader's
+ * default (`ResourceLoader#withCredentials`).
  * @returns {Promise<ArrayBuffer>} The response.
  */
 const fetchArrayBuffer = (url, credentials) => new Promise((resolve, reject) => {
     http.get(url, {
         responseType: Http.ResponseType.ARRAY_BUFFER,
         retry: true,
-        withCredentials: credentials === 'include'
+        withCredentials: credentials ? credentials === 'include' : undefined
     }, (err, data) => {
         if (err) {
             reject(new Error(`meshlet records fetch failed (${err}): ${url}`));

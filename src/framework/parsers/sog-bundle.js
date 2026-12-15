@@ -100,7 +100,7 @@ const inflate = async (compressed) => {
 };
 
 const downloadArrayBuffer = async (url, asset) => {
-    const response = await (asset.file?.contents ?? fetch(url.load, { credentials: getFetchCredentials() }));
+    const response = await (asset.file?.contents ?? fetch(url.load, { credentials: getFetchCredentials(url.load) }));
     if (!response) {
         throw new Error('Error loading resource');
     }

@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 
+import { http } from '../../../src/platform/net/http.js';
 import { MeshletFetchScheduler } from '../../../src/scene/meshlet/streaming/meshlet-fetch-scheduler.js';
 
 const URL = 'https://example.com/pages_0.dat';
@@ -65,6 +66,29 @@ describe('MeshletFetchScheduler', function () {
         expect(ArrayBuffer.isView(copyB), 'an ArrayBuffer of its own').to.equal(false);
         expect(copyB.byteLength).to.equal(50);
         expect(new Uint8Array(copyB)).to.deep.equal(FILE.slice(200, 250));
+    });
+
+    it('sends the loader\'s credentials default per URL unless the request sets a mode', async function () {
+        const modes = [];
+        const serve = host();
+        globalThis.fetch = (url, init) => {
+            modes.push([url, init.credentials]);
+            return serve(url, init);
+        };
+        http.withCredentials = url => url.startsWith('https://example.com/');
+        try {
+            const scheduler = new MeshletFetchScheduler(4);
+            await scheduler.fetchRange(URL, 0, 10);
+            await scheduler.fetchRange('https://other.com/pages_0.dat', 0, 10);
+            await scheduler.fetchRange('https://other.com/pages_1.dat', 0, 10, { credentials: 'include' });
+        } finally {
+            http.withCredentials = false;
+        }
+        expect(modes).to.deep.equal([
+            [URL, 'include'],
+            ['https://other.com/pages_0.dat', 'same-origin'],
+            ['https://other.com/pages_1.dat', 'include']
+        ]);
     });
 
     it('rejects a range the response ends before', async function () {
