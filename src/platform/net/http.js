@@ -22,6 +22,32 @@ import { math } from '../../core/math/math.js';
  */
 
 /**
+ * Resolves a request URL against the document's base URL (as the request itself is), so a {@link HttpWithCredentialsCallback}
+ * can compare origins without handling relative URLs itself. A URL that cannot be resolved (no
+ * document, or malformed) is returned unchanged.
+ *
+ * @param {string} url - The URL, absolute or relative.
+ * @returns {string} The absolute URL.
+ */
+const toAbsoluteUrl = (url) => {
+    try {
+        return new URL(url, globalThis.document?.baseURI ?? globalThis.location?.href).href;
+    } catch {
+        return url;
+    }
+};
+
+/**
+ * @callback HttpWithCredentialsCallback
+ * Callback used by {@link Http#withCredentials} (and {@link ResourceLoader#withCredentials}) to
+ * decide, per request, whether it is sent with credentials (cookies, client TLS certificates and
+ * HTTP authentication). Called once for every asset request, so keep it cheap.
+ * @param {string} url - The absolute URL being requested (relative URLs are resolved against the
+ * document's location).
+ * @returns {boolean} True to send the request with credentials.
+ */
+
+/**
  * Used to send and receive HTTP requests.
  *
  * @category Framework
@@ -74,15 +100,16 @@ class Http {
     /**
      * The default `withCredentials` value used by requests that don't specify it explicitly in
      * their options. When true, cross-origin requests are sent with credentials (cookies, client
-     * TLS certificates and HTTP authentication). Individual requests can still override this via
-     * `options.withCredentials`. Defaults to false.
+     * TLS certificates and HTTP authentication). A function decides per request instead: it is
+     * called with the absolute URL and returns true to send credentials. Individual requests can
+     * still override this via `options.withCredentials`. Defaults to false.
      *
      * This is a process-global default on the shared {@link http} instance and applies to all
-     * XHR-based requests (most asset loads). Loaders that stream with `fetch` instead read it
-     * through {@link getFetchCredentials}. Prefer setting it via
-     * {@link ResourceLoader#withCredentials}.
+     * XHR-based requests (most asset loads). Loaders that stream with `fetch` or load through an
+     * image element instead resolve it through {@link Http#resolveWithCredentials} or
+     * {@link getFetchCredentials}. Prefer setting it via {@link ResourceLoader#withCredentials}.
      *
-     * @type {boolean}
+     * @type {boolean|HttpWithCredentialsCallback}
      * @ignore
      */
     withCredentials = false;
@@ -98,6 +125,22 @@ class Http {
      * @ignore
      */
     byteCache = null;
+
+    /**
+     * Resolves {@link Http#withCredentials} for one request: the flag itself, or the callback's
+     * answer for the request's absolute URL.
+     *
+     * @param {string} url - The URL being requested, absolute or relative to the document.
+     * @returns {boolean} True when the request should be sent with credentials.
+     * @ignore
+     */
+    resolveWithCredentials(url) {
+        const withCredentials = this.withCredentials;
+        if (typeof withCredentials !== 'function') {
+            return withCredentials;
+        }
+        return !!withCredentials(toAbsoluteUrl(url));
+    }
 
     /**
      * The configured concurrency limit. See {@link Http#maxConcurrentRequests}.
@@ -489,7 +532,7 @@ class Http {
 
         const xhr = new XMLHttpRequest();
         xhr.open(method, url, options.async);
-        xhr.withCredentials = options.withCredentials !== undefined ? options.withCredentials : this.withCredentials;
+        xhr.withCredentials = options.withCredentials !== undefined ? options.withCredentials : this.resolveWithCredentials(url);
         xhr.responseType = options.responseType || this._guessResponseType(url);
 
         // Set the http headers
@@ -861,14 +904,15 @@ class Http {
 const http = new Http();
 
 /**
- * The `fetch` credentials mode matching {@link Http#withCredentials}. A loader that streams asset
- * data with `fetch` instead of going through {@link Http#request} has to apply the flag itself,
- * since it only reaches `XMLHttpRequest`. `same-origin` is `fetch`'s own default, so passing this
- * when the flag is off changes nothing.
+ * The `fetch` credentials mode matching {@link Http#withCredentials} for a URL. A loader that
+ * streams asset data with `fetch` instead of going through {@link Http#request} has to apply the
+ * flag itself, since it only reaches `XMLHttpRequest`. `same-origin` is `fetch`'s own default, so
+ * passing this when credentials are off changes nothing.
  *
+ * @param {string} url - The URL about to be fetched, absolute or relative to the document.
  * @returns {RequestCredentials} The credentials mode to pass to `fetch`.
  * @ignore
  */
-const getFetchCredentials = () => (http.withCredentials ? 'include' : 'same-origin');
+const getFetchCredentials = url => (http.resolveWithCredentials(url) ? 'include' : 'same-origin');
 
 export { http, Http, getFetchCredentials };

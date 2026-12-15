@@ -9,6 +9,7 @@ import { http } from '../../platform/net/http.js';
  * @import { BundlesFilterCallback } from '../asset/asset-registry.js'
  * @import { ResourceHandler } from './handler.js'
  * @import { ByteCache } from '../../platform/net/byte-cache.js'
+ * @import { HttpWithCredentialsCallback } from '../../platform/net/http.js'
  */
 
 /**
@@ -420,25 +421,35 @@ class ResourceLoader {
      * non-wildcard `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials: true`.
      * Defaults to false.
      *
+     * Pass a function instead to decide per request: it is called with each request's absolute
+     * URL and returns true to send that request with credentials. Use it to send a login cookie
+     * to the hosts that need it without exposing it to every other host assets load from. The
+     * function runs once per request, so keep it cheap.
+     *
      * Set this before assets start loading (i.e. before {@link AppBase#preload} or
      * {@link AssetRegistry#load}). Note this is a process-global setting (it applies to the shared
      * HTTP layer), so with multiple applications the last value set wins. It covers every asset
-     * load, including the asset bundle and gaussian splat loaders that fetch their data directly
-     * rather than through the HTTP layer.
+     * load, including the asset bundle, gaussian splat and meshlet streaming loaders that fetch
+     * their data directly rather than through the HTTP layer, and textures loaded through an image
+     * element.
      *
-     * @type {boolean}
+     * @type {boolean|HttpWithCredentialsCallback}
      * @example
      * // load all assets from an authenticated cross-origin host
      * app.loader.withCredentials = true;
+     * @example
+     * // send credentials only to the asset CDN
+     * app.loader.withCredentials = url => new URL(url).hostname === 'assets.example.com';
      */
     set withCredentials(value) {
-        http.withCredentials = !!value;
+        http.withCredentials = typeof value === 'function' ? value : !!value;
     }
 
     /**
-     * Gets whether asset requests are sent with credentials.
+     * Gets whether asset requests are sent with credentials: a boolean, or the function that
+     * decides per request.
      *
-     * @type {boolean}
+     * @type {boolean|HttpWithCredentialsCallback}
      */
     get withCredentials() {
         return http.withCredentials;

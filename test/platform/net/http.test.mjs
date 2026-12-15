@@ -504,6 +504,50 @@ describe('Http', function () {
             expect(getFetchCredentials()).to.equal('include');
         });
 
+        it('asks a callback per URL, passing the absolute URL', function () {
+            const seen = [];
+            http.withCredentials = (url) => {
+                seen.push(url);
+                return new URL(url).hostname === 'auth.example.com';
+            };
+
+            expect(getFetchCredentials('https://auth.example.com/a.glb')).to.equal('include');
+            expect(getFetchCredentials('https://cdn.example.com/a.glb')).to.equal('same-origin');
+            expect(http.resolveWithCredentials('/test/assets/test.json')).to.equal(false);
+
+            expect(seen[0]).to.equal('https://auth.example.com/a.glb');
+            expect(seen[1]).to.equal('https://cdn.example.com/a.glb');
+            // relative URLs reach the callback resolved against the document
+            expect(seen[2]).to.equal(new URL('/test/assets/test.json', document.baseURI).href);
+        });
+
+        it('applies the callback\'s answer to XHR requests', function (done) {
+            const sent = spy(XMLHttpRequest.prototype, 'send');
+            http.withCredentials = url => url.endsWith('test.json');
+
+            http.get('/test/assets/test.json', (err) => {
+                expect(err).to.equal(null);
+                expect(sent.firstCall.thisValue.withCredentials).to.equal(true);
+
+                http.get('/someurl.json', () => {
+                    expect(sent.secondCall.thisValue.withCredentials).to.equal(false);
+                    done();
+                });
+            });
+        });
+
+        it('lets a request\'s own withCredentials option override the callback', function (done) {
+            const sent = spy(XMLHttpRequest.prototype, 'send');
+            const callback = spy(() => true);
+            http.withCredentials = callback;
+
+            http.get('/test/assets/test.json', { withCredentials: false }, () => {
+                expect(sent.firstCall.thisValue.withCredentials).to.equal(false);
+                expect(callback.callCount).to.equal(0);
+                done();
+            });
+        });
+
     });
 
 });

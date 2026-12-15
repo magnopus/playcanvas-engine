@@ -342,6 +342,22 @@ describe('BundleHandler', function () {
         });
     });
 
+    it('asks a ResourceLoader#withCredentials callback about the bundle URL', function (done) {
+        const decide = stub().returns(true);
+        app.loader.withCredentials = decide;
+        expect(app.loader.withCredentials).to.equal(decide);
+        const fetched = stub(global, 'fetch').rejects(new Error('recorded'));
+        stub(Debug, 'error');
+
+        const handler = app.loader.getHandler('bundle');
+        handler.maxRetries = 0;
+        handler.load({ load: 'https://auth.example.com/test.tar', original: 'test.tar' }, () => {
+            expect(decide.firstCall.args[0]).to.equal('https://auth.example.com/test.tar');
+            expect(fetched.firstCall.args[1].credentials).to.equal('include');
+            done();
+        });
+    });
+
     it('loadUrl() calls callback if bundle loaded', function (done) {
         app.assets.add(bundleAsset);
         app.assets.add(assets[0]);

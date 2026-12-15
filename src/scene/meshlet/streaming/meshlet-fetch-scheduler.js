@@ -1,4 +1,5 @@
 import { Debug } from '../../../core/debug.js';
+import { getFetchCredentials } from '../../../platform/net/http.js';
 
 /**
  * @import { ByteCache } from '../../../platform/net/byte-cache.js'
@@ -40,7 +41,8 @@ const PRIORITY_SHARE = [1, 0.5, 0.25, 0.25];
 
 /**
  * @typedef {object} MeshletFetchRequestOptions
- * @property {string|null} [credentials] - Fetch credentials mode, or null for the default.
+ * @property {string|null} [credentials] - Fetch credentials mode, or null to follow
+ * `ResourceLoader#withCredentials`.
  * @property {string|null} [cacheVersion] - Versions the request's `MeshletFetchScheduler#byteCache`
  * key: the bytes are cached under `<url>#v=<cacheVersion>`, so content replaced behind an
  * unversioned URL (a rebake) misses instead of being served stale. Null keys by the URL alone.
@@ -402,7 +404,9 @@ class MeshletFetchScheduler {
         let end = 0;
         /** @type {RequestInit} */
         const init = {};
-        if (head.credentials) init.credentials = head.credentials;
+        // without an explicit mode the request follows the loader's default, so a per-URL
+        // ResourceLoader#withCredentials callback covers sidecars as well as the asset itself
+        init.credentials = head.credentials ?? getFetchCredentials(head.url);
         if (ranged) {
             start = Infinity;
             for (const req of batch) {

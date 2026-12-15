@@ -320,6 +320,17 @@ describe('MAG_meshlets extensions', function () {
             expect(http.get.firstCall.args[1].withCredentials).to.equal(true);
         });
 
+        it('leaves credentials to the loader default when no mode is given', async function () {
+            const { gltf, bufferViews } = buildAsset();
+            const resource = createMeshlets(null, gltf, bufferViews);
+            resource.releaseRecords();
+
+            serve(toGlb(gltf, bufferViews));
+            await restoreMeshletRecords('a.glb', resource);
+
+            expect(http.get.firstCall.args[1].withCredentials).to.equal(undefined);
+        });
+
         it('fails for records in a compressed buffer view', async function () {
             const { gltf, bufferViews } = buildAsset();
             const resource = createMeshlets(null, gltf, bufferViews);

@@ -374,8 +374,9 @@ class MeshletComponent extends Component {
      * With an asset, each URI resolves through the application's URL resolver relative to the
      * asset's file URL - the same route the asset itself loaded by - so a host that rewrites or
      * signs a package's URLs serves the sidecars too, and requests carry cookies when the asset
-     * was loaded with `crossOrigin: 'use-credentials'`. A direct resource with an explicit
-     * {@link baseUrl} appends the URI to it and sends no credentials (null).
+     * was loaded with `crossOrigin: 'use-credentials'`; otherwise they follow
+     * `ResourceLoader#withCredentials`. A direct resource with an explicit {@link baseUrl}
+     * appends the URI to it (null options: the loader's credentials default applies).
      *
      * @type {import('../../../scene/meshlet/meshlet-world.js').MeshletFetchOptions|null}
      * @ignore
