@@ -65,6 +65,7 @@ export { FringingEffect } from './effects/fringing/fringing-effect.js';
 export { GradingEffect } from './effects/grading/grading-effect.js';
 export { LensFlare } from './effects/lens-flare/lens-flare.js';
 export { LensFlareEffect } from './effects/lens-flare/lens-flare-effect.js';
+export { MotionBlurEffect } from './effects/motion-blur/motion-blur-effect.js';
 export { SmaaEffect } from './effects/smaa/smaa-effect.js';
 export { SsaoEffect } from './effects/ssao/ssao-effect.js';
 export { TaaEffect } from './effects/taa/taa-effect.js';

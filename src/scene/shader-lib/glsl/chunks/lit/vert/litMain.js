@@ -64,6 +64,14 @@ mat4 dModelMatrix;
     #include "msdfVS"
 #endif
 
+#ifdef MOTION_PASS
+    // the view projections without the camera jitter, and the rigid motion of the mesh instance
+    // since the previous frame, mapping its current world positions to the previous ones
+    uniform mat4 matrix_motionViewProjection;
+    uniform mat4 matrix_motionPrevViewProjection;
+    uniform mat4 matrix_motionPrevModelDelta;
+#endif
+
 #include  "litEngineCodeVS"
 #include  "litUserCodeVS"
 
@@ -145,6 +153,11 @@ void main(void) {
 
     #ifdef MSDF
         unpackMsdfParams();
+    #endif
+
+    #ifdef MOTION_PASS
+        vMotionCurrent = matrix_motionViewProjection * vec4(vPositionW, 1.0);
+        vMotionPrevious = matrix_motionPrevViewProjection * (matrix_motionPrevModelDelta * vec4(vPositionW, 1.0));
     #endif
 
     #include "litEngineMainEndVS"

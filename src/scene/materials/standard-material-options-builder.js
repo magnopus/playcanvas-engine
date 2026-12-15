@@ -5,6 +5,7 @@ import {
 import {
     BLEND_NONE,
     MASK_AFFECT_DYNAMIC,
+    SHADER_MOTION,
     SHADER_PREPASS,
     SHADERDEF_DIRLM, SHADERDEF_INSTANCING, SHADERDEF_LM, SHADERDEF_MORPH_POSITION, SHADERDEF_MORPH_NORMAL, SHADERDEF_NOSHADOW,
     SHADERDEF_SCREENSPACE, SHADERDEF_SKIN, SHADERDEF_TANGENTS, SHADERDEF_VCOLOR, SHADERDEF_LMAMBIENT,
@@ -28,11 +29,11 @@ const notBlack = (color) => {
 };
 
 class StandardMaterialOptionsBuilder {
-    // Minimal options for Depth and Shadow passes, and the outline pass
+    // Minimal options for Depth, Shadow and Motion passes, and the outline pass
     updateMinRef(options, scene, stdMat, objDefs, pass, lightList, vertexFormat, outlinePass = false) {
         this._updateSharedOptions(options, scene, stdMat, objDefs, pass);
         this._updateMinOptions(options, stdMat, pass, outlinePass);
-        this._updateUVOptions(options, stdMat, objDefs, vertexFormat, true);
+        this._updateUVOptions(options, stdMat, objDefs, vertexFormat, true, undefined, pass === SHADER_MOTION);
     }
 
     updateRef(options, scene, cameraShaderParams, stdMat, objDefs, pass, lightList, vertexFormat) {
@@ -93,7 +94,7 @@ class StandardMaterialOptionsBuilder {
         }
     }
 
-    _updateUVOptions(options, stdMat, objDefs, vertexFormat, minimalOptions, cameraShaderParams) {
+    _updateUVOptions(options, stdMat, objDefs, vertexFormat, minimalOptions, cameraShaderParams, motionPass = false) {
         const hasVcolor = (objDefs & SHADERDEF_VCOLOR) !== 0;
 
         options.litOptions.vertexColors = false;
@@ -102,7 +103,7 @@ class StandardMaterialOptionsBuilder {
         // the material declares its texture slots with
         const textureIdentifiers = stdMat.textureIdentifiers;
         for (const p of _matTex2D.keys()) {
-            this._updateTexOptions(options, stdMat, p, vertexFormat, hasVcolor, minimalOptions, textureIdentifiers);
+            this._updateTexOptions(options, stdMat, p, vertexFormat, hasVcolor, minimalOptions, textureIdentifiers, motionPass);
         }
 
         // true if ssao is applied directly in the lit shaders. Also ensure the AO part is generated in the front end
@@ -125,10 +126,14 @@ class StandardMaterialOptionsBuilder {
         options.litOptions.useAo = options.aoMap || options.aoVertexColor || options.litOptions.ssao;
     }
 
-    _updateTexOptions(options, stdMat, p, vertexFormat, hasVcolor, minimalOptions, textureIdentifiers) {
+    _updateTexOptions(options, stdMat, p, vertexFormat, hasVcolor, minimalOptions, textureIdentifiers, motionPass) {
         const isOpacity = p === 'opacity';
 
-        if (!minimalOptions || isOpacity) {
+        // the motion pass evaluates the glyph coverage of text too. The minimal passes share their
+        // options, so the map is reset by the others
+        const isMsdf = p === 'msdf';
+
+        if (!minimalOptions || isOpacity || isMsdf) {
             const mname = `${p}Map`;
             const vname = `${p}VertexColor`;
             const vcname = `${p}VertexColorChannel`;
@@ -157,6 +162,10 @@ class StandardMaterialOptionsBuilder {
                 return;
             }
 
+            if (isMsdf && minimalOptions && !motionPass) {
+                return;
+            }
+
             if (p !== 'height' && stdMat[vname]) {
                 if (hasVcolor) {
                     options[vname] = stdMat[vname];
@@ -180,18 +189,26 @@ class StandardMaterialOptionsBuilder {
 
     _updateMinOptions(options, stdMat, pass, outlinePass) {
 
-        // pre-pass uses the same dither setting as forward pass, otherwise shadow dither
-        const isPrepass = pass === SHADER_PREPASS;
-        options.litOptions.opacityShadowDither = isPrepass ? stdMat.opacityDither : stdMat.opacityShadowDither;
+        // pre-pass and motion pass use the same dither setting as forward pass, otherwise shadow dither
+        const motionPass = pass === SHADER_MOTION;
+        const forwardDither = pass === SHADER_PREPASS || motionPass;
+        options.litOptions.opacityShadowDither = forwardDither ? stdMat.opacityDither : stdMat.opacityShadowDither;
 
         options.litOptions.lights = [];
 
+        // the motion pass keeps the blend type of the material, as its opacity, and the glyph
+        // coverage of text, decide which pixels the motion of a blended surface is written to
+        options.litOptions.useMsdf = motionPass && !!stdMat.msdfMap;
+        options.litOptions.msdfTextAttribute = motionPass && !!stdMat.msdfTextAttribute;
+
         // the outline pass is a forward pass which outputs the outline color, so it skips the
-        // clustered lighting too, and outputs an alpha of 1 with the opacity used by the alpha
-        // test only. Both are set by the shared options on every call, so they do not leak into
-        // the other minimal passes.
+        // clustered lighting, as does the motion pass, and outputs an alpha of 1 with the opacity
+        // used by the alpha test only. Both are set by the shared options on every call, so they do
+        // not leak into the other minimal passes.
         if (outlinePass) {
             options.litOptions.blendType = BLEND_NONE;
+        }
+        if (outlinePass || motionPass) {
             options.litOptions.clusteredLightingEnabled = false;
             options.litOptions.clusteredLightingCookiesEnabled = false;
             options.litOptions.clusteredLightingShadowsEnabled = false;

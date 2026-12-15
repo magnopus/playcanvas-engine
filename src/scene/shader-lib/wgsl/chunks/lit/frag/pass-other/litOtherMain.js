@@ -9,6 +9,11 @@ export default /* wgsl */`
     #include "floatAsUintPS"
 #endif
 
+#if defined(MOTION_PASS) && defined(LIT_MSDF)
+    #include "gammaPS"
+    #include "msdfPS"
+#endif
+
 @fragment
 fn fragmentMain(input: FragmentInput) -> FragmentOutput {
 
@@ -40,6 +45,23 @@ fn fragmentMain(input: FragmentInput) -> FragmentOutput {
 
     #ifdef PREPASS_PASS
         output.color = float2vec4(vLinearDepth);
+    #endif
+
+    #ifdef MOTION_PASS
+        // a blended surface owns the motion only where it is mostly opaque, elsewhere what shows
+        // through it keeps its own
+        #if LIT_BLEND_TYPE != NONE
+            var coverage = litArgs_opacity;
+            #ifdef LIT_MSDF
+                coverage = applyMsdf(vec4f(coverage)).a;
+            #endif
+            if (coverage < 0.5) {
+                discard;
+            }
+        #endif
+
+        // the offset to the previous position in normalized device coordinates, and the linear depth
+        output.color = vec4f(vMotionPrevious.xy / vMotionPrevious.w - vMotionCurrent.xy / vMotionCurrent.w, vMotionCurrent.w, 1.0);
     #endif
 
     #include "litEngineMainEndPS"

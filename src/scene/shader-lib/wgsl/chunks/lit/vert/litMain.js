@@ -67,6 +67,14 @@ var<private> dModelMatrix: mat4x4f;
     #include "msdfVS"
 #endif
 
+#ifdef MOTION_PASS
+    // the view projections without the camera jitter, and the rigid motion of the mesh instance
+    // since the previous frame, mapping its current world positions to the previous ones
+    uniform matrix_motionViewProjection: mat4x4f;
+    uniform matrix_motionPrevViewProjection: mat4x4f;
+    uniform matrix_motionPrevModelDelta: mat4x4f;
+#endif
+
 #include  "litEngineCodeVS"
 #include  "litUserCodeVS"
 
@@ -157,6 +165,11 @@ fn vertexMain(input : VertexInput) -> VertexOutput {
     #ifdef NINESLICED
         output.vMask = dMaskGlobal;
         output.vTiledUv = dTiledUvGlobal;
+    #endif
+
+    #ifdef MOTION_PASS
+        output.vMotionCurrent = uniform.matrix_motionViewProjection * vec4f(output.vPositionW, 1.0);
+        output.vMotionPrevious = uniform.matrix_motionPrevViewProjection * (uniform.matrix_motionPrevModelDelta * vec4f(output.vPositionW, 1.0));
     #endif
 
     #include "litEngineMainEndVS"

@@ -11,7 +11,7 @@ export default /* wgsl */`
     #include "clipPlanesPS"
 #endif
 
-#if defined(PICK_PASS) || defined(PREPASS_PASS)
+#if defined(PICK_PASS) || defined(PREPASS_PASS) || defined(MOTION_PASS)
 
     #include "frontendCodePS"
     #include "litEngineCodePS"
