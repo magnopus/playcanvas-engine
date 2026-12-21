@@ -204,7 +204,7 @@ class RenderPassPicker extends RenderPass {
             // draws are lit by, since one indirect draw covers the whole world.
             if (!this._meshletAdded && renderer.meshletDirector?.isLightLayer(srcLayer)) {
                 this._meshletAdded = true;
-                const mis = renderer.meshletDirector.preparePicking(camera, mapping);
+                const mis = renderer.meshletDirector.preparePicking(camera, mapping, renderTarget);
                 for (let j = 0; j < mis.length; j++) tempMeshInstances.push(mis[j]);
             }
 

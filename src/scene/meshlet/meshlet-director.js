@@ -3,8 +3,8 @@ import { Frustum } from '../../core/shape/frustum.js';
 import { Mat4 } from '../../core/math/mat4.js';
 import { math } from '../../core/math/math.js';
 import { Vec3 } from '../../core/math/vec3.js';
-import { LAYERID_WORLD, SPECOCC_AO } from '../constants.js';
-import { MESHLET_BUCKET_COUNT } from './constants.js';
+import { LAYERID_WORLD, PROJECTION_PERSPECTIVE, SPECOCC_AO } from '../constants.js';
+import { MESHLET_BUCKET_COUNT, MESHLET_SW_MAX_RECORDS, MESHLET_SW_MAX_TRIANGLE_PIXELS } from './constants.js';
 import { MeshletBudgetManager } from './meshlet-budget-manager.js';
 import { MeshletRebuildCarry } from './meshlet-retention.js';
 import { MeshletShadowRenderer } from './meshlet-shadow-renderer.js';
@@ -15,6 +15,7 @@ import { MeshletResidency } from './streaming/meshlet-residency.js';
 /**
  * @import { CameraComponent } from '../../framework/components/camera/component.js'
  * @import { Color } from '../../core/math/color.js'
+ * @import { Vec4 } from '../../core/math/vec4.js'
  * @import { ForwardRenderer } from '../renderer/forward-renderer.js'
  * @import { Layer } from '../layer.js'
  * @import { LayerComposition } from '../composition/layer-composition.js'
@@ -52,6 +53,12 @@ import { MeshletResidency } from './streaming/meshlet-residency.js';
 const _viewProj = new Mat4();
 const _frustum = new Frustum();
 
+/**
+ * @param {Vec4} rect - A camera rect, normalized.
+ * @returns {boolean} True when it covers the whole target.
+ */
+const isFullRect = rect => rect.x === 0 && rect.y === 0 && rect.z === 1 && rect.w === 1;
+
 const BYTES_PER_MB = 1024 * 1024;
 
 // Every culled view (camera or shadow face) takes MESHLET_ROOT_BANDS + 5 indirect dispatch slots
@@ -84,7 +91,9 @@ const MESHLET_DIRECTOR_SETTINGS = Object.freeze({
     shadowMatchCameraLod: false,
     cssPixels: true,
     fastLoad: true,
-    specularOcclusion: SPECOCC_AO
+    specularOcclusion: SPECOCC_AO,
+    rasterMode: 'hardware',
+    swRasterMaxPixels: 32
 });
 
 /**
@@ -503,6 +512,44 @@ class MeshletDirector {
     fastLoad = MESHLET_DIRECTOR_SETTINGS.fastLoad;
 
     /**
+     * How the camera views rasterize their clusters. 'hardware' draws every cluster through the
+     * GPU rasterizer. 'hybrid' sends clusters at most {@link swRasterMaxPixels} across on screen
+     * (and, when the index buffer is full, any that could not take an index range) to a compute
+     * rasterizer writing a 64-bit visibility buffer. A full-screen pass exports its depth into
+     * the depth buffer before the hardware clusters draw, and after them a full-screen lit
+     * resolve shades the software pixels they left uncovered with the same lit backend (lights,
+     * shadows, fog, the camera's tone mapping), gated by stencil when the target has a stencil
+     * buffer, else by an EQUAL test of the re-exported depth. Lightmapped, alpha-tested and
+     * outlined instances stay in hardware.
+     *
+     * It applies to a camera view only when the device has atomic-vec2u-min-max, the camera is
+     * perspective, not in XR, not multi-sampled and renders the full target (no viewport or
+     * scissor rect), the visibility buffer (8 bytes a pixel) fits a storage buffer binding and
+     * the camera's worlds hold at most 2^23 records together; otherwise the view rasterizes in
+     * hardware, and frees its software raster resources. Shadow views always do.
+     *
+     * Experimental. Its full-screen resolves are a fixed cost per world and phase with software
+     * clusters (a phase without any skips them): it pays off on a geometry-bound view of many
+     * small clusters (Zorah), and costs time on a light one with few. Defaults to 'hardware'.
+     *
+     * @type {string}
+     * @ignore
+     */
+    rasterMode = MESHLET_DIRECTOR_SETTINGS.rasterMode;
+
+    /**
+     * Projected cluster size on screen, in render target pixels, at or below which the hybrid
+     * {@link rasterMode} rasterizes a cluster in software - measured from the cluster's bounding
+     * sphere at its near edge. 0 rasterizes everything in hardware while keeping the hybrid
+     * pipeline. Clamped to half the largest triangle the software rasterizer draws (128), so a
+     * cluster sent to it cannot hold a triangle it skips. Defaults to 32.
+     *
+     * @type {number}
+     * @ignore
+     */
+    swRasterMaxPixels = MESHLET_DIRECTOR_SETTINGS.swRasterMaxPixels;
+
+    /**
      * Called each time the world becomes {@link playable}.
      *
      * @type {(() => void)|null}
@@ -748,16 +795,27 @@ class MeshletDirector {
         const cameraComponent = view.cameraComponent;
         view.syncMaterials();
         view.culler.pressureScale = this.budget.pressureScale;
-        // grow first, then read demand: buffers must not change once the frame is encoding
-        view.applyPendingGrowth();
-        view.monitorIndexDemand();
 
         // With a CameraFrame the camera's own renderTarget is the output (often the backbuffer);
         // the scene renders into the frame pass's internal target - which holds the depth the
         // HZB needs and, with a render scale, the resolution the cut is measured against.
         const rt = cameraComponent.framePasses?.[0]?.rt ?? cameraComponent.renderTarget;
+        // decided before the growth: a hybrid frame's index buffer holds only the hardware subset
+        const swRaster = this._swRasterAllowed(view, rt);
+        // grow first, then read demand: buffers must not change once the frame is encoding
+        view.applyPendingGrowth(swRaster);
+        view.monitorIndexDemand();
+
         const projScale = this._setupProjection(view, rt);
         const useOcclusion = this._setupOcclusion(view, rt);
+        if (view.swRaster !== swRaster) {
+            view.swRaster = swRaster;
+            if (!swRaster) view.releaseSw();
+            // a CameraFrame splices the software raster pass in when it rebuilds
+            this._invalidateCameraFrame(cameraComponent);
+        }
+        view.culler.swRaster = swRaster;
+        view.culler.swMaxPixels = Math.min(this.swRasterMaxPixels, MESHLET_SW_MAX_TRIANGLE_PIXELS / 2);
         view.culler.beginFrame(this._frustumPlanes, cameraComponent.entity.getPosition(), projScale, _viewProj.data,
             useOcclusion ? view.hzb : null);
         this._reportDeferredRoots(view);
@@ -861,6 +919,53 @@ class MeshletDirector {
         view.culler.viewDir = cameraComponent.entity.forward;
         view.useOcclusion = useOcclusion;
         return useOcclusion;
+    }
+
+    /**
+     * Whether a camera view rasterizes small clusters in software this frame - see
+     * {@link rasterMode} for the conditions.
+     *
+     * @param {MeshletView} view - The view.
+     * @param {RenderTarget|null} rt - The target the scene renders into.
+     * @returns {boolean} True for the hybrid raster.
+     * @private
+     */
+    _swRasterAllowed(view, rt) {
+        if (this.rasterMode !== 'hybrid' || !this.renderer) return false;
+        const device = this.device;
+        // the default mode: no feature is the common case, not worth a warning
+        if (!device.supportsAtomicVec2uMinMax) return false;
+        const cameraComponent = view.cameraComponent;
+        const camera = cameraComponent.camera;
+        if (camera.projection !== PROJECTION_PERSPECTIVE || camera.xrActive) return false;
+        if ((rt ? rt.samples : device.samples) > 1) return false;
+        // the software raster and the resolves address the whole target, pixel for pixel
+        if (!isFullRect(camera.rect) || !isFullRect(camera.scissorRect)) {
+            Debug.warnOnce('MeshletDirector: rasterMode \'hybrid\' needs a camera rendering the full target (no viewport or scissor rect); rasterizing in hardware.');
+            return false;
+        }
+        const width = rt?.width ?? device.width;
+        const height = rt?.height ?? device.height;
+        const visBytes = width * height * 8;
+        if (visBytes > (device.limits?.maxStorageBufferBindingSize ?? Number.MAX_SAFE_INTEGER)) {
+            Debug.warnOnce(`MeshletDirector: the ${width}x${height} visibility buffer (${visBytes} bytes) exceeds the device's maxStorageBufferBindingSize; rasterizing in hardware.`);
+            return false;
+        }
+        // Every world's software records share the camera's visibility buffer payload. Decide
+        // here, before this view's phase-1 cull is encoded: a view culled for software whose
+        // records then had no payload range would lose its small clusters for the frame. The
+        // other worlds' views may still grow this frame, so count what they will grow to.
+        let records = 0;
+        for (const director of this.group.directors) {
+            if (director.rasterMode !== 'hybrid') continue;
+            const other = director === this ? view : director.views.get(cameraComponent);
+            if (other) records += other.frameRecordCapacity;
+        }
+        if (records > MESHLET_SW_MAX_RECORDS) {
+            Debug.warnOnce(`MeshletDirector: the camera's ${records} records across all worlds exceed the visibility buffer payload (${MESHLET_SW_MAX_RECORDS}); rasterizing in hardware.`);
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -1137,12 +1242,18 @@ class MeshletDirector {
      * whole world, so it travels in objectData and the fragment shader emits it
      * (PICK_CUSTOM_ID in the chunk set) instead of the picker's per-mesh-instance uniform.
      *
+     * In the hybrid {@link rasterMode} the software clusters are in no hardware draw: a
+     * full-screen pick resolve draws this frame's software pixels from the visibility buffer
+     * first, with their depth, and the hardware draws composite against it.
+     *
      * @param {CameraComponent} cameraComponent - The camera being picked through.
      * @param {Map<number, object>} mapping - Picker id -> object map to add this world's ids to.
+     * @param {RenderTarget|null} [renderTarget] - The pick target, which may be smaller than the
+     * camera's scene target the visibility buffer matches.
      * @returns {MeshInstance[]} Instances to draw into the pick buffer, empty when this camera
      * has no meshlet view.
      */
-    preparePicking(cameraComponent, mapping) {
+    preparePicking(cameraComponent, mapping, renderTarget = null) {
         const view = this.views.get(cameraComponent);
         if (!view || !this.world.finalized) return [];
 
@@ -1152,9 +1263,21 @@ class MeshletDirector {
         }
 
         // Phase 1 draws the previously-visible set and phase 2 the newly-disoccluded remainder,
-        // so with occlusion on both are needed to cover what is actually on screen.
+        // so with occlusion on both are needed to cover what is actually on screen. Redrawing
+        // phase 1's args after phase 2 is sound because phase 2 appends its records and indices
+        // after phase 1's rather than reusing them (see resetPhase2WGSL).
         const count = view.useOcclusion ? view.meshInstances.length : MESHLET_BUCKET_COUNT;
-        return view.meshInstances.slice(0, count);
+        const mis = view.meshInstances.slice(0, count);
+        // the visibility buffer holds this frame's software pixels until the next frame clears it
+        const pick = view.swRaster ? view._swPick : null;
+        if (pick) {
+            const info = view._swVisInfo;
+            const scale = view._swPickTarget;
+            scale[0] = info[0] / (renderTarget?.width ?? this.device.width);
+            scale[1] = info[1] / (renderTarget?.height ?? this.device.height);
+            mis.unshift(pick);
+        }
+        return mis;
     }
 
     /**

@@ -95,6 +95,8 @@ const _tempProjMat0 = new Mat4();
 const _tempProjMat1 = new Mat4();
 const _tempProjMat4 = new Mat4();
 const _tempProjMat5 = new Mat4();
+const _tempViewMat = new Mat4();
+const _tempJitter = new Vec2();
 const _tempSet = new Set();
 
 const _tempMeshInstances = [];
@@ -517,6 +519,62 @@ class Renderer {
     }
 
     /**
+     * The clip-space offset this frame's TAA jitter moves a camera's projection by, when it
+     * renders into a target - the offset {@link setCameraUniforms} applies. Zero when the camera
+     * does not jitter.
+     *
+     * @param {Camera} camera - The camera.
+     * @param {RenderTarget|null|undefined} target - The render target, null for the back buffer.
+     * @param {Vec2} out - Receives the x and y offsets.
+     * @returns {Vec2} The offsets.
+     * @ignore
+     */
+    getCameraJitter(camera, target, out) {
+        const { jitter } = camera;
+        if (!(jitter > 0)) {
+            return out.set(0, 0);
+        }
+        const targetWidth = target ? target.width : this.device.width;
+        const targetHeight = target ? target.height : this.device.height;
+        const offset = _haltonSequence[this.device.renderVersion % _haltonSequence.length];
+        return out.set(jitter * (offset.x * 2 - 1) / targetWidth, jitter * (offset.y * 2 - 1) / targetHeight);
+    }
+
+    /**
+     * The view-projection matrix the forward passes of this frame render a (non-XR) camera with
+     * into a target - the `matrix_viewProjection` {@link setCameraUniforms} sets: the projection
+     * in the shader conventions (flipped for a flipped target, WebGPU depth range), with this
+     * frame's jitter, times the view matrix. Work that must line up with the rasterized frame
+     * pixel for pixel (a compute rasterizer) uses it.
+     *
+     * @param {Camera} camera - The camera.
+     * @param {RenderTarget|null|undefined} target - The render target, null for the back buffer.
+     * @param {Mat4} out - Receives the matrix.
+     * @param {Mat4} [outProjection] - Receives the projection alone (with jitter), when given.
+     * @returns {Mat4} The matrix.
+     * @ignore
+     */
+    getCameraViewProjection(camera, target, out, outProjection) {
+        let projMat = camera.projectionMatrix;
+        if (camera.calculateProjection) {
+            camera.calculateProjection(projMat, VIEW_CENTER);
+        }
+        projMat = Camera.applyShaderProjectionTransform(projMat, outProjection ?? _tempProjMat4, target?.flipY, this.device.isWebGPU);
+        const jitter = this.getCameraJitter(camera, target, _tempJitter);
+        projMat.data[8] += jitter.x;
+        projMat.data[9] += jitter.y;
+
+        const view = _tempViewMat;
+        if (camera.calculateTransform) {
+            camera.calculateTransform(view, VIEW_CENTER);
+        } else {
+            view.setTRS(camera._node.getPosition(), camera._node.getRotation(), Vec3.ONE);
+        }
+        view.invert();
+        return out.mul2(projMat, view);
+    }
+
+    /**
      * Set up the camera uniforms for rendering to a render target.
      *
      * @param {Camera} camera - The camera.
@@ -553,19 +611,8 @@ class Renderer {
             projMatSkybox = Camera.applyShaderProjectionTransform(projMatSkybox, _tempProjMat1, flipY, webgpu);
 
             // camera jitter
-            const { jitter } = camera;
-            let jitterX = 0;
-            let jitterY = 0;
-            if (jitter > 0) {
-
-                // render target size
-                const targetWidth = target ? target.width : this.device.width;
-                const targetHeight = target ? target.height : this.device.height;
-
-                // offsets
-                const offset = _haltonSequence[this.device.renderVersion % _haltonSequence.length];
-                jitterX = jitter * (offset.x * 2 - 1) / targetWidth;
-                jitterY = jitter * (offset.y * 2 - 1) / targetHeight;
+            const { x: jitterX, y: jitterY } = this.getCameraJitter(camera, target, _tempJitter);
+            if (camera.jitter > 0) {
 
                 // apply jitter to projection matrix, on top of any off-center projection offset
                 projMat = _tempProjMat4.copy(projMat);

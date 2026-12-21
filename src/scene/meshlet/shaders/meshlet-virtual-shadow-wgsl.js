@@ -26,12 +26,14 @@ const addressing = /* wgsl */ `
 
 // Dispatch only after the final world's draw. The following lighting pass sees either
 // all of the depth and metadata writes or none. Failed pages never publish a mapping.
-const publishShadowWGSL = /* wgsl */ `
+// The source is the hardware raster's depth atlas, or the compute raster's u32 scratch
+// of one block per scheduled page (see meshlet-shadow-raster-wgsl.js).
+const publishShadow = scratch => /* wgsl */ `
     ${addressing}
     uniform virtualPages: array<vec4f, ${MAX_SHADOW_REFRESHES}>;
     uniform virtualEpoch: f32;
     uniform shadowZ: vec4f;
-    var shadowDepth: texture_depth_2d;
+    ${scratch ? 'var<storage, read> shadowScratch: array<u32>;' : 'var shadowDepth: texture_depth_2d;'}
     var virtualOutput: texture_storage_2d<r32float, write>;
     var<storage, read> shadowState: array<u32>;
 
@@ -42,8 +44,10 @@ const publishShadowWGSL = /* wgsl */ `
         if ((mask & (1u << (i & 31u))) == 0u) { return; }
         let page = uniform.virtualPages[i];
         let slot = u32(page.w);
-        let src = vec2u(i % ${R.GRID}u, i / ${R.GRID}u) * ${R.TILE}u + gid.xy;
-        let z = textureLoad(shadowDepth, vec2i(src), 0);
+        ${scratch ?
+        `let z = bitcast<f32>(shadowScratch[i * ${R.TILE * R.TILE}u + gid.y * ${R.TILE}u + gid.x]);` :
+        `let src = vec2u(i % ${R.GRID}u, i / ${R.GRID}u) * ${R.TILE}u + gid.xy;
+        let z = textureLoad(shadowDepth, vec2i(src), 0);`}
         // Retain depth in light-space metres. Each batch can fit different world bounds.
         let meters = (z - uniform.shadowZ.w) / length(uniform.shadowZ.xyz);
         textureStore(virtualOutput, virtualTileOrigin(slot) + vec2i(gid.xy), vec4f(select(meters, 1e30, z == 1.0)));
@@ -57,6 +61,10 @@ const publishShadowWGSL = /* wgsl */ `
         }
     }
 `;
+
+const publishShadowWGSL = publishShadow(false);
+
+const publishShadowScratchWGSL = publishShadow(true);
 
 const virtualLookupWGSL = /* wgsl */ `
     ${addressing}
@@ -180,7 +188,13 @@ const virtualShadowWGSL = /* wgsl */ `
     fn virtualShadow(world: vec3f, depth: f32) -> f32 {
         // Derivatives must precede divergent page lookups. Use the triangle plane,
         // since smooth vertex normals can differ sharply from the rasterised slope.
+        // A visibility buffer resolve has it from the triangle itself: its quads straddle
+        // triangles (see buildMeshletLitChunks).
+        #ifdef MESHLET_VISBUFFER_RESOLVE
+        let plane = meshletResolvePlane();
+        #else
         let plane = cross(dpdx(world), dpdy(world));
+        #endif
         let settings = uniform.virtualSettings;
         if (settings.w == 0.0 || depth > settings.y) { return 1.0; }
         let xy = vec2f(dot(world, uniform.virtualRight), dot(world, uniform.virtualUp));
@@ -232,4 +246,4 @@ const virtualShadowWGSL = /* wgsl */ `
     }
 `;
 
-export { WIDTH, HEIGHT, publishShadowWGSL, virtualLookupWGSL, virtualShadowWGSL };
+export { WIDTH, HEIGHT, publishShadowScratchWGSL, publishShadowWGSL, virtualLookupWGSL, virtualShadowWGSL };

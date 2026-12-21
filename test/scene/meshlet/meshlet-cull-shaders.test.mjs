@@ -2,10 +2,10 @@ import { expect } from 'chai';
 
 import { NullGraphicsDevice } from '../../../src/platform/graphics/null/null-graphics-device.js';
 import {
-    CULL_PARAMS_VEC4S, CUT_BUDGET, MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT,
+    CULL_PARAMS_VEC4S, CUT_BUDGET, INDIRECT_DRAW_U32S, SHADOW_RASTER, MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT,
     MESHLET_CELL_CULL_WORKGROUP, MESHLET_CELL_SIZE, MESHLET_COUNTER, MESHLET_COUNTER_CLEAR_U32S, MESHLET_CULL_SLICE,
     MESHLET_GPU, MESHLET_GPU_U32S, MESHLET_DISPATCH_WIDTH, MESHLET_INDEX_WRITE_WORKGROUP, MESHLET_LIST_WORKGROUP,
-    MESHLET_VISIBLE_CELLS_BASE, OBJECT_DATA, OBJECT_DATA_U32S, PRIMITIVE_DATA, RECORD_U32S, TEX_RESIDENCY_U32S
+    MESHLET_SW_MAX_TRIANGLE_PIXELS, MESHLET_VISIBLE_CELLS_BASE, OBJECT_DATA, OBJECT_DATA_U32S, PRIMITIVE_DATA, RECORD_U32S, TEX_RESIDENCY_U32S
 } from '../../../src/scene/meshlet/constants.js';
 import { MeshletCullShaders } from '../../../src/scene/meshlet/meshlet-cull-shaders.js';
 import * as commonWGSL from '../../../src/scene/meshlet/shaders/meshlet-cull-common-wgsl.js';
@@ -13,8 +13,10 @@ import * as cullWGSL from '../../../src/scene/meshlet/shaders/meshlet-cull-wgsl.
 import * as cutWGSL from '../../../src/scene/meshlet/shaders/meshlet-cut-wgsl.js';
 import * as pageWGSL from '../../../src/scene/meshlet/shaders/meshlet-page-wgsl.js';
 import * as rootWGSL from '../../../src/scene/meshlet/shaders/meshlet-root-admit-wgsl.js';
-import { meshletShadowBoundsWGSL, meshletShadowProbeWGSL } from '../../../src/scene/meshlet/shaders/meshlet-shadow-probe-wgsl.js';
+import { MAX_SHADOW_REFRESHES, meshletShadowBoundsWGSL, meshletShadowProbeWGSL } from '../../../src/scene/meshlet/shaders/meshlet-shadow-probe-wgsl.js';
 import * as rasterWGSL from '../../../src/scene/meshlet/shaders/meshlet-shadow-raster-wgsl.js';
+import * as swRasterWGSL from '../../../src/scene/meshlet/shaders/meshlet-sw-raster-wgsl.js';
+import { publishShadowScratchWGSL, publishShadowWGSL } from '../../../src/scene/meshlet/shaders/meshlet-virtual-shadow-wgsl.js';
 import { jsdomSetup, jsdomTeardown } from '../../jsdom.mjs';
 
 // The cull shaders cannot run headless, but their text is a contract with the JS that binds and
@@ -51,6 +53,37 @@ describe('meshlet cull shaders', function () {
         for (const [name, text] of Object.entries(compute)) {
             expect(count(text, /var<storage/g), name).to.be.at.most(8);
         }
+    });
+
+    it('meter the hybrid cull\'s hardware subset before occlusion, and demote only what the software raster draws', function () {
+        const text = cullWGSL.meshletCullWGSL;
+        const meter = text.indexOf(`counters[${MESHLET_COUNTER.HW_DEMAND_BASE}u + bucket]`);
+        expect(meter, 'hardware demand counted').to.be.above(-1);
+        // the whole cut in the frustum, not just the visible part
+        expect(meter).to.be.below(text.indexOf('let visibleNow = hzbVisible'));
+        // in the hybrid variant only: the hardware cull is unchanged
+        const block = text.lastIndexOf('#ifdef MESHLET_SW_RASTER', meter);
+        expect(text.indexOf('#endif', block)).to.be.above(meter);
+        expect(text.indexOf('#else', block)).to.satisfy(i => i === -1 || i > meter);
+        // counted by one dispatch per frame (the culler picks it), not by phase
+        expect(text).to.include('!swSized && uniform.swCountDemand != 0u');
+        // a demoted cluster cannot hold a triangle the software raster skips, off axis included
+        expect(text).to.include(`swEligible && swScreenPx <= ${MESHLET_SW_MAX_TRIANGLE_PIXELS / 2}.0`);
+        expect(text).to.include('let swSized = swFits && clusterPx <= uniform.swMaxPixels');
+        expect(text).to.include('if (swFits) {');
+        expect(text).to.include(`counters[${MESHLET_COUNTER.SW_DEMOTED}u]`);
+        expect(cullWGSL.indexWriteWGSL).to.include(`counters[${MESHLET_COUNTER.DROPPED}u]`);
+    });
+
+    it('draw a phase\'s software resolves only when the phase has software clusters', function () {
+        const text = swRasterWGSL.meshletSwRasterArgsWGSL;
+        expect(text).to.include('uniform drawSlot : u32;');
+        expect(text).to.include('var<storage, read_write> indirectDraw : array<u32>;');
+        // one indexed full-screen triangle, one instance when the phase drew any cluster
+        expect(text).to.include(`let base = uniform.drawSlot * ${INDIRECT_DRAW_U32S}u;`);
+        expect(text).to.include('indirectDraw[base + 0u] = 3u;');
+        expect(text).to.include('indirectDraw[base + 1u] = select(0u, 1u, count > start);');
+        for (let i = 2; i < INDIRECT_DRAW_U32S; i++) expect(text).to.include(`indirectDraw[base + ${i}u] = 0u;`);
     });
 
     it('size each workgroup by the constant its dispatch is computed from', function () {
@@ -110,15 +143,23 @@ describe('meshlet cull shaders', function () {
         expect(Math.max(...Object.values(MESHLET_COUNTER))).to.be.below(MESHLET_COUNTER_CLEAR_U32S);
     });
 
-    it('reset only the drawn records and index reservations between the two phases', function () {
-        // demand, rendered totals and record demand accumulate across both phases
+    it('append phase 2 after phase 1, snapshotting where it starts instead of resetting', function () {
         const text = cullWGSL.resetPhase2WGSL;
-        const cleared = new Set(indices(text, 'counters'));
-        const [, from, to] = /for \(var i = (\d+)u; i < (\d+)u; i\+\+\)/.exec(text);
-        for (let i = Number(from); i < Number(to); i++) cleared.add(i);
-        const expected = [MESHLET_COUNTER.RECORDS];
-        for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) expected.push(MESHLET_COUNTER.CURSOR_BASE + b, MESHLET_COUNTER.COMMITTED_BASE + b);
-        expect([...cleared].sort((a, b) => a - b)).to.deep.equal(expected.sort((a, b) => a - b));
+        // stores only the snapshot words: records, cursors and committed ends carry on
+        const stored = Array.from(text.matchAll(/atomicStore\(&counters\[(\d+)u/g)).map(([, i]) => Number(i));
+        expect(stored.sort((a, b) => a - b)).to.deep.equal([MESHLET_COUNTER.PHASE1_RECORDS, MESHLET_COUNTER.PHASE1_COMMITTED_BASE]);
+        expect(text).to.include(`counters[${MESHLET_COUNTER.PHASE1_COMMITTED_BASE}u + b], atomicLoad(&counters[${MESHLET_COUNTER.COMMITTED_BASE}u + b])`);
+        expect(text).to.include(`b < ${MESHLET_BUCKET_COUNT}u`);
+        // finalize draws each bucket from its phase-1 end, and counts only the phase's records
+        const finalize = cullWGSL.finalizeArgsWGSL;
+        expect(finalize).to.include(`counters[${MESHLET_COUNTER.PHASE1_COMMITTED_BASE}u + bucket]`);
+        expect(finalize).to.include('indirectDraw[base + 2u] = bucketBase + start;');
+        expect(finalize).to.include(`counters[${MESHLET_COUNTER.PHASE1_RECORDS}u]`);
+        // the index write covers the phase's own records, from the snapshot
+        expect(cullWGSL.indexWriteWGSL).to.include(`counters[${MESHLET_COUNTER.PHASE1_RECORDS}u]`);
+        expect(cullWGSL.indexWriteWGSL).to.include('let recordIndex = phaseFirstRecord() +');
+        // the snapshot words are part of the per-frame clear, so phase 1 and single-phase views read zero
+        expect(MESHLET_COUNTER.PHASE1_COMMITTED_BASE + MESHLET_BUCKET_COUNT).to.be.at.most(MESHLET_COUNTER_CLEAR_U32S);
     });
 
     it('declare one index capacity per bucket wherever indices are reserved', function () {
@@ -274,6 +315,37 @@ describe('meshlet cull shaders', function () {
                 expect(set.cutEmit.definition.cshader).to.include('slot + emitted > uniform.recordCapacity');
                 set.destroy();
             }
+        });
+
+        it('rasterize virtual shadow pages in compute into one cleared u32 block per scheduled page', function () {
+            const { shadowComputeRasterWGSL: raster, shadowScratchClearWGSL: clear, shadowCheckScratchWGSL: check } = rasterWGSL;
+            const texels = SHADOW_RASTER.TILE * SHADOW_RASTER.TILE;
+            expect(rasterWGSL.SHADOW_PAGE_TEXELS).to.equal(texels);
+            // the empty value is the bits of depth 1.0, the hardware path's depth clear
+            const one = new Uint32Array(new Float32Array([1]).buffer)[0];
+            expect(clear).to.include(`shadowScratch[id.y * ${texels}u + id.x] = ${one}u`);
+            // nearest wins, both sides, the hardware draw's offset and its depth clip
+            expect(raster).to.include('atomicMin(&shadowScratch[rowBase + u32(x)], bits)');
+            expect(raster).to.include('meshletClusterError(mref) * objectData[instance].maxScale * length(uniform.shadowZ.xyz)');
+            expect(raster).to.include('if (z < 0.0 || z > 1.0) { continue; }');
+            expect(raster).not.to.include('cullBack');
+            // the page's block, addressed with the hardware atlas's rows (row 0 is the +up edge)
+            expect(raster).to.include(`let pageBase = record.bucket * ${texels}u`);
+            expect(raster).to.include('vec2f(ndc.x + 1.0, 1.0 - ndc.y)');
+            // workgroup memory within the WebGPU guaranteed 16 KiB
+            const words = [...raster.matchAll(/var<workgroup> \w+: array<(\w+), (\d+)>/g)]
+            .reduce((sum, [, type, n]) => sum + Number(n) * (type === 'vec2f' ? 2 : 1), 0);
+            expect(words * 4).to.be.below(16384);
+            expect(check).to.include('if (tile >= uniform.shadowCount) { return; }');
+            // the publish pass reads the same block of batch page i, or the hardware atlas
+            expect(publishShadowScratchWGSL).to.include(`shadowScratch[i * ${texels}u + gid.y * ${SHADOW_RASTER.TILE}u + gid.x]`);
+            expect(publishShadowWGSL).to.include('textureLoad(shadowDepth');
+            expect(publishShadowWGSL).not.to.include('shadowScratch');
+            // the compute raster has no index arena: more records fit, and its default triangle
+            // budget keeps the hardware's per-batch work
+            expect(SHADOW_RASTER.COMPUTE_MAX_COPIES).to.be.above(SHADOW_RASTER.MAX_COPIES);
+            expect(SHADOW_RASTER.COMPUTE_MAX_TRIANGLES).to.equal(SHADOW_RASTER.MAX_TRIANGLES);
+            expect(MAX_SHADOW_REFRESHES).to.be.at.most(SHADOW_RASTER.GRID * SHADOW_RASTER.GRID);
         });
 
         it('compiles every compute shader once and releases them with the placeholder HZB', function () {

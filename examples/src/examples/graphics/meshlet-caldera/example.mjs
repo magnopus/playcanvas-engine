@@ -232,6 +232,8 @@ const shadowDemand = (probeCasters || params.get('shadowDemand') === '1') && dev
     : null;
 if (shadowDemand) {
     app.systems.meshlet.group.shadowDemand = shadowDemand;
+    // ?vsmRaster=hardware rasterizes the shadow pages with indexed draws instead of the compute raster
+    if (shadowDemand.casters?.raster && params.get('vsmRaster') === 'hardware') shadowDemand.casters.raster.rasterMode = 'hardware';
     if (shadowDemand.casters?.virtual) {
         shadowDemand.casters.virtual.enabled = params.get('shadows') !== '0';
         shadowDemand.casters.virtual.temporal = params.get('pcssTemporal') === '1';

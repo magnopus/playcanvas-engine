@@ -1,10 +1,12 @@
 import { Compute } from '../../platform/graphics/compute.js';
-import { BUFFERUSAGE_COPY_DST } from '../../platform/graphics/constants.js';
+import { BUFFERUSAGE_COPY_DST, BUFFERUSAGE_COPY_SRC } from '../../platform/graphics/constants.js';
 import { StorageBuffer } from '../../platform/graphics/storage-buffer.js';
+import { WebgpuReadbackPool } from '../../platform/graphics/webgpu/webgpu-readback-pool.js';
 import {
     CULL_PARAMS, CULL_PARAMS_VEC4S, MESHLET_BUCKET_COUNT, MESHLET_CELL_CULL_WORKGROUP, MESHLET_COUNTER,
     MESHLET_COUNTER_CLEAR_U32S, MESHLET_CULL_SLICE, MESHLET_DISPATCH_WIDTH, MESHLET_LIST_WORKGROUP, MESHLET_ROOT_BANDS,
-    MESHLET_ROOT_BAND_MAX_PIXELS, MESHLET_ROOT_BAND_OCTAVES, MESHLET_STRIDED_GROUPS, ROOT_LIST_U32S, claimPersistBase
+    MESHLET_ROOT_BAND_MAX_PIXELS, MESHLET_ROOT_BAND_OCTAVES, MESHLET_STRIDED_GROUPS, MESHLET_SW_LIST, ROOT_LIST_U32S,
+    claimPersistBase
 } from './constants.js';
 import { MeshletCullShaders } from './meshlet-cull-shaders.js';
 import { TRACEID_GPU_TIMINGS } from '../../core/constants.js';
@@ -20,16 +22,19 @@ import { Tracing } from '../../core/tracing.js';
  */
 
 /**
- * Binds the per-bucket index capacities. Both the cull pass (to clamp reservations and to place
- * each bucket's range) and finalizeArgs (to compute each draw's firstIndex) read them; unused
- * ones are simply not referenced by that shader.
+ * Binds the per-bucket index capacities. Root admission and the cut charge the selected cut
+ * against the view's {@link MeshletView#indexCapacity}; the cull pass (to clamp reservations
+ * and to place each bucket's range) and finalizeArgs (to compute each draw's firstIndex) read
+ * the index buffer's ranges, {@link MeshletView#hwIndexCapacity} - the same values unless the
+ * view sizes its index buffer to the hybrid raster's hardware subset. Unused ones are simply not
+ * referenced by that shader.
  *
  * @param {Compute} compute - The compute instance.
- * @param {MeshletView} view - The view holding the capacities.
+ * @param {number[]} capacities - The per-bucket capacities.
  */
-const bindCapacities = (compute, view) => {
+const bindCapacities = (compute, capacities) => {
     for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
-        compute.setParameter(`indexCapacity${b}`, view.indexCapacity[b]);
+        compute.setParameter(`indexCapacity${b}`, capacities[b]);
     }
 };
 
@@ -218,6 +223,46 @@ class MeshletCuller {
      */
     _prevHzbShape = [0, 0, 0, 0];
 
+    /**
+     * Hybrid raster mode for this frame (see MeshletDirector#rasterMode): the cull sends clusters
+     * at most {@link swMaxPixels} across to the software work list. Set before
+     * {@link beginFrame}; the director only sets it on a two-phase or single-phase camera view.
+     *
+     * @type {boolean}
+     */
+    swRaster = false;
+
+    /** @type {number} - projected cluster size (render target pixels) software takes, 0 for none. */
+    swMaxPixels = 0;
+
+    /**
+     * Count the triangles the hybrid cull sends to software and to hardware, read back into
+     * {@link lastSwStats}. Costs two contended atomics per cluster, so off by default.
+     *
+     * @type {boolean}
+     */
+    swStats = false;
+
+    /**
+     * The last software work list header read back while {@link swStats} is on: clusters
+     * rasterized in software (both phases), of which in phase 1, and the triangles sent to
+     * software and to hardware.
+     *
+     * @type {{ clusters: number, phase1: number, swTriangles: number, hwTriangles: number }}
+     */
+    lastSwStats = { clusters: 0, phase1: 0, swTriangles: 0, hwTriangles: 0 };
+
+    /**
+     * The hybrid raster mode's computes and work list, created the first frame it is used.
+     *
+     * @type {{ cull: Compute, cull2: Compute, args: Compute[], raster: Compute[], list: StorageBuffer, capacity: number, chains: object, readback: WebgpuReadbackPool|null, statsData: Uint32Array, statsBusy: boolean }|null}
+     * @private
+     */
+    _sw = null;
+
+    /** @type {boolean} - this frame's chains are the hybrid ones. @private */
+    _swPhase = false;
+
     /** @private */
     _passSuffix = '';
 
@@ -304,7 +349,7 @@ class MeshletCuller {
             compute.setParameter('totalPairs', world.totalPairs);
             compute.setParameter('freeBase', world.totalPairs + world.instanceCount);
             compute.setParameter('recordCapacity', view.recordCapacity);
-            bindCapacities(compute, view);
+            bindCapacities(compute, view.indexCapacity);
             compute.setParameter('cutGroups', world.cut.groups);
             compute.setParameter('objectData', world.objectDataBuffer);
             compute.setParameter('cullParams[0]', this.cullParams);
@@ -361,7 +406,7 @@ class MeshletCuller {
             compute.setParameter('rootBand', band);
             compute.setParameter('totalPairs', world.totalPairs);
             compute.setParameter('recordCapacity', view.recordCapacity);
-            bindCapacities(compute, view);
+            bindCapacities(compute, view.indexCapacity);
             compute.setParameter('cutGroups', world.cut.groups);
             compute.setParameter('residency', world.residencyBuffer);
             compute.setParameter('requests', world.requestsBuffer);
@@ -412,7 +457,7 @@ class MeshletCuller {
 
         for (const meshletCull of [this.meshletCull, this.meshletCullPhase2]) {
             meshletCull.setParameter('recordCapacity', view.recordCapacity);
-            bindCapacities(meshletCull, view);
+            bindCapacities(meshletCull, view.hwIndexCapacity);
             meshletCull.setParameter('objectData', world.objectDataBuffer);
             meshletCull.setParameter('recordSlotWords', world.recordSlotWords);
             meshletCull.setParameter('recordBaseWords', world.recordBaseWords);
@@ -434,7 +479,7 @@ class MeshletCuller {
 
         for (const finalizeArgs of [this.finalizeArgs, this.finalizeArgsPhase2]) {
             finalizeArgs.setParameter('recordCapacity', view.recordCapacity);
-            bindCapacities(finalizeArgs, view);
+            bindCapacities(finalizeArgs, view.hwIndexCapacity);
             finalizeArgs.setParameter('counters', view.countersBuffer);
         }
 
@@ -511,8 +556,11 @@ class MeshletCuller {
      * @param {MeshletView} view - The view.
      */
     bindIndexState(view) {
-        for (const compute of [...this.queueStages.map(s => s.compute), ...this.rootAdmit, this.meshletCull, this.meshletCullPhase2, this.finalizeArgs, this.finalizeArgsPhase2]) {
-            bindCapacities(compute, view);
+        for (const compute of [...this.queueStages.map(s => s.compute), ...this.rootAdmit]) {
+            bindCapacities(compute, view.indexCapacity);
+        }
+        for (const compute of [...this._cullComputes(), this.finalizeArgs, this.finalizeArgsPhase2]) {
+            bindCapacities(compute, view.hwIndexCapacity);
         }
         for (const compute of [this.indexWrite, this.indexWritePhase2]) {
             compute.setParameter('drawIndices', view.indexBuffer);
@@ -529,17 +577,162 @@ class MeshletCuller {
         this.cutEmit.setParameter('recordCapacity', view.recordCapacity);
         this.cutEmit.setParameter('selectedMeshlets', view.selectedMeshletsBuffer);
         this.selectedArgs.setParameter('itemCapacity', view.recordCapacity);
-        for (const compute of [this.meshletCull, this.meshletCullPhase2]) {
+        for (const compute of this._cullComputes()) {
             compute.setParameter('selectedMeshlets', view.selectedMeshletsBuffer);
         }
         for (const compute of [...this.queueStages.map(s => s.compute), ...this.rootAdmit]) compute.setParameter('recordCapacity', view.recordCapacity);
-        for (const compute of [this.meshletCull, this.meshletCullPhase2, this.indexWrite, this.indexWritePhase2]) {
+        for (const compute of [...this._cullComputes(), this.indexWrite, this.indexWritePhase2]) {
             compute.setParameter('records', view.recordsBuffer);
             compute.setParameter('recordCapacity', view.recordCapacity);
         }
         for (const compute of [this.finalizeArgs, this.finalizeArgsPhase2]) {
             compute.setParameter('recordCapacity', view.recordCapacity);
         }
+        if (this._sw) {
+            for (const compute of this._sw.raster) compute.setParameter('records', view.recordsBuffer);
+            this._allocSwList();
+        }
+    }
+
+    /**
+     * The cull computes: the hardware path's, then the hybrid ones once they exist.
+     *
+     * @returns {Compute[]} The computes.
+     * @private
+     */
+    _cullComputes() {
+        const sw = this._sw;
+        return sw ? [this.meshletCull, this.meshletCullPhase2, sw.cull, sw.cull2] : [this.meshletCull, this.meshletCullPhase2];
+    }
+
+    /**
+     * Creates the hybrid raster mode's computes the first frame it is used: the software-routing
+     * cull (both phases), and per phase the software raster's args and the rasterizer. The
+     * hardware path never creates them.
+     *
+     * @private
+     */
+    _ensureSw() {
+        if (this._sw) return;
+        const { device, world, view } = this;
+        const shaders = this.shaders.swShaders();
+        const cull = new Compute(device, shaders.cull, 'MeshletMeshletCullSw');
+        const cull2 = new Compute(device, shaders.cull, 'MeshletMeshletCullSwP2');
+        for (const compute of [cull, cull2]) {
+            compute.setParameter('recordCapacity', view.recordCapacity);
+            bindCapacities(compute, view.hwIndexCapacity);
+            compute.setParameter('objectData', world.objectDataBuffer);
+            compute.setParameter('recordSlotWords', world.recordSlotWords);
+            compute.setParameter('recordBaseWords', world.recordBaseWords);
+            compute.setParameter('cullParams[0]', this.cullParams);
+            compute.setParameter('selectedMeshlets', view.selectedMeshletsBuffer);
+            compute.setParameter('counters', view.countersBuffer);
+            compute.setParameter('records', view.recordsBuffer);
+            compute.setParameter('requests', world.requestsBuffer);
+            compute.setParameter('visBits', view.visBitsBuffer);
+            compute.setParameter('hzbTexture', this.dummyHzb);
+        }
+        cull2.setParameter('phase', 2);
+        const args = [1, 2].map(phase => new Compute(device, shaders.args, `MeshletSwRasterArgs${phase}`));
+        const raster = [1, 2].map(phase => new Compute(device, shaders.raster, `MeshletSwRaster${phase}`));
+        args.forEach((compute, i) => compute.setParameter('phase', i + 1));
+        for (const compute of raster) {
+            compute.setParameter('objectData', world.objectDataBuffer);
+            compute.setParameter('recordSlotWords', world.recordSlotWords);
+            compute.setParameter('recordBaseWords', world.recordBaseWords);
+            compute.setParameter('pageSizeWords', world.pageSizeBytes / 4);
+            compute.setParameter('records', view.recordsBuffer);
+        }
+        const chains = { ...this._chains };
+        chains.cull = [cull, this.finalizeArgs];
+        chains.phase1 = this._chains.phase1.map(c => (c === this.meshletCull ? cull : c));
+        chains.phase2 = this._chains.phase2.map(c => (c === this.meshletCullPhase2 ? cull2 : c));
+        this._sw = {
+            cull,
+            cull2,
+            args,
+            raster,
+            chains,
+            list: null,
+            capacity: 0,
+            readback: null,
+            statsData: new Uint32Array(MESHLET_SW_LIST.HEADER),
+            statsBusy: false
+        };
+        this._allocSwList();
+        this._bindPagePool();
+    }
+
+    /**
+     * (Re)allocates the software work list for the view's record capacity: every software
+     * cluster holds a record, so the list cannot hold more.
+     *
+     * @private
+     */
+    _allocSwList() {
+        const sw = this._sw;
+        const capacity = this.view.recordCapacity;
+        if (sw.list && sw.capacity === capacity) return;
+        sw.list?.destroy();
+        sw.capacity = capacity;
+        sw.list = new StorageBuffer(this.device, (MESHLET_SW_LIST.HEADER + capacity) * 4, BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);
+        for (const compute of [sw.cull, sw.cull2, ...sw.args, ...sw.raster]) {
+            compute.setParameter('swList', sw.list);
+            if (compute !== sw.cull && compute !== sw.cull2) compute.setParameter('listCapacity', capacity);
+        }
+    }
+
+    /**
+     * Encodes a phase of the software rasterizer of this view into a list of computes: its
+     * indirect args, then the raster of the phase's software clusters into the camera's
+     * visibility buffer. Phase 1 must be dispatched after this frame's phase-1 cull, phase 2
+     * after the phase-2 cull.
+     *
+     * @param {number} phase - 1 or 2.
+     * @param {StorageBuffer} visBuffer - The camera's visibility buffer.
+     * @param {Float32Array} viewProj - The frame's view-projection, as the forward passes use it.
+     * @param {Float32Array} viewport - Width, height, front-face sign, phase.
+     * @param {Float32Array} depthParams - The scene depth of 1/w: x + y * (1/w).
+     * @param {number} worldBase - This view's first payload record in the camera's space.
+     * @param {Compute[]} out - Receives the computes, args then raster.
+     * @returns {number} The indirect draw slot the args write the phase's resolve draw into
+     * (one full-screen triangle when the phase has software clusters, else none), or -1 when
+     * nothing was encoded.
+     */
+    encodeSwRaster(phase, visBuffer, viewProj, viewport, depthParams, worldBase, out) {
+        const sw = this._sw;
+        if (!sw) return -1;
+        const { device } = this;
+        const slot = device.getIndirectDispatchSlot();
+        const drawSlot = device.getIndirectDrawSlot();
+        const args = sw.args[phase - 1];
+        args.setParameter('dispatchSlot', slot);
+        args.setParameter('indirectDispatch', device.indirectDispatchBuffer);
+        args.setParameter('drawSlot', drawSlot);
+        args.setParameter('indirectDraw', device.indirectDrawBuffer);
+        args.setupDispatch(1);
+        const raster = sw.raster[phase - 1];
+        raster.setParameter('visBuffer', visBuffer);
+        raster.setParameter('viewProj', viewProj);
+        raster.setParameter('viewport', viewport);
+        raster.setParameter('depthParams', depthParams);
+        raster.setParameter('worldBase', worldBase);
+        raster.setupIndirectDispatch(slot);
+        out.push(args, raster);
+        return drawSlot;
+    }
+
+    /**
+     * Frees the hybrid raster mode's computes and software work list (see {@link _ensureSw}),
+     * for a view back on hardware rasterization. Its next hybrid frame creates them again.
+     */
+    releaseSw() {
+        const sw = this._sw;
+        if (!sw) return;
+        for (const compute of [sw.cull, sw.cull2, ...sw.args, ...sw.raster]) compute.destroy();
+        sw.list?.destroy();
+        sw.readback?.destroy();
+        this._sw = null;
     }
 
     /**
@@ -566,6 +759,7 @@ class MeshletCuller {
             for (const compute of this._computes()) compute.destroy();
             this._chains = null;
         }
+        this.releaseSw();
 
         // the shaders and the placeholder HZB are shared across cullers unless this one
         // compiled its own set
@@ -592,8 +786,13 @@ class MeshletCuller {
             compute.setParameter('meshletRecordPool', records);
         }
         if ((this.shaders.raster || this.shaders.sphereReference) && world.pagePool) this.meshletCull.setParameter('pagePool', world.pagePool);
-        this.meshletCull.setParameter('meshletRecordPool', records);
-        this.meshletCullPhase2.setParameter('meshletRecordPool', records);
+        for (const compute of this._cullComputes()) compute.setParameter('meshletRecordPool', records);
+        if (this._sw) {
+            for (const compute of this._sw.raster) {
+                compute.setParameter('pagePool', world.pagePool);
+                compute.setParameter('meshletRecordPool', records);
+            }
+        }
         this._pagePoolVersion = world.pagePoolVersion;
     }
 
@@ -609,7 +808,11 @@ class MeshletCuller {
      */
     beginFrame(frustumPlanes, cameraPos, projScale, viewProj, hzb) {
         const { device, world, view } = this;
+        const swRaster = this.swRaster && !this.probeChains;
+        if (swRaster) this._ensureSw();
         if (this._pagePoolVersion !== world.pagePoolVersion) this._bindPagePool();
+        // the hybrid cull, or the hardware path's
+        const meshletCull = swRaster ? this._sw.cull : this.meshletCull;
         // a pyramid recreated since its last build holds no depth yet, and would hide everything
         const twoPhase = this.twoPhase && !!hzb?.texture && hzb.valid;
 
@@ -707,6 +910,20 @@ class MeshletCuller {
         const nextBase = this.persistBase + (1 - this._parity) * this.persistWords;
         encoder.clearBuffer(view.claimBitsBuffer.impl.buffer, 0, this.persistBase * 4);
         encoder.clearBuffer(view.claimBitsBuffer.impl.buffer, nextBase * 4, this.persistWords * 4);
+        if (swRaster) {
+            // last frame's header first, while the stats are on
+            if (this.swStats) this._readSwStats();
+            encoder.clearBuffer(this._sw.list.impl.buffer, 0, MESHLET_SW_LIST.HEADER * 4);
+            meshletCull.setParameter('swMaxPixels', this.swMaxPixels);
+            meshletCull.setParameter('swStats', this.swStats ? 1 : 0);
+            this._sw.cull2.setParameter('swMaxPixels', this.swMaxPixels);
+            this._sw.cull2.setParameter('swStats', this.swStats ? 1 : 0);
+            // the hardware subset's demand is metered once: by phase 2 when phase 1 ran as such,
+            // else by the single phase - a frame without a valid pyramid still runs phase 2
+            // (see dispatchPhase2), which would count the same clusters again
+            meshletCull.setParameter('swCountDemand', twoPhase ? 0 : 1);
+            this._sw.cull2.setParameter('swCountDemand', twoPhase ? 1 : 0);
+        }
         const hysteresis = this.hysteresis && this._hasPrevious;
         this.rootClassify.setParameter('prevBase', prevBase);
         this.rootClassify.setParameter('hasPrevious', hysteresis ? 1 : 0);
@@ -733,7 +950,8 @@ class MeshletCuller {
         this._dispatchSlotWrite = this.probeChains ? -1 : device.getIndirectDispatchSlot();
 
         this._hzbTexture = twoPhase ? hzb.texture : null;
-        this.meshletCull.setParameter('hzbTexture', this._hzbTexture ?? this.dummyHzb);
+        this._swPhase = swRaster;
+        meshletCull.setParameter('hzbTexture', this._hzbTexture ?? this.dummyHzb);
         // last frame's pyramid: the texture this frame's HZB passes overwrite later, after admission
         this.rootClassify.setParameter('hzbTexture', this._hzbTexture ?? this.dummyHzb);
 
@@ -762,14 +980,14 @@ class MeshletCuller {
         this.selectedArgs.setParameter('indirectDispatch', device.indirectDispatchBuffer);
 
         // phase-1 (or single-phase) chain
-        this.meshletCull.setParameter('phase', twoPhase ? 1 : 0);
+        meshletCull.setParameter('phase', twoPhase ? 1 : 0);
 
         this.cutEmitArgs.setParameter('dispatchSlot', this._dispatchSlotCull);
         this.cutEmitArgs.setParameter('indirectDispatch', device.indirectDispatchBuffer);
         this.cutEmitArgs.setupDispatch(1);
         this.cutEmit.setupDispatch(MESHLET_STRIDED_GROUPS);
         this.selectedArgs.setupDispatch(1);
-        this.meshletCull.setupDispatch(MESHLET_STRIDED_GROUPS);
+        meshletCull.setupDispatch(MESHLET_STRIDED_GROUPS);
         if (this.probeChains) {
             device.computeDispatch(this.probeChains.traversal, this.probeReference ? 'MeshletCombinedTraversal' : 'MeshletCasterTraversal');
             if (this.probeChains.sphere) {
@@ -789,7 +1007,7 @@ class MeshletCuller {
         this.finalizeArgs.setupDispatch(1);
         this.indexWrite.setupDispatch(MESHLET_STRIDED_GROUPS);
 
-        const chains = this._chains;
+        const chains = swRaster ? this._sw.chains : this._chains;
         const names = this._passNames;
         const profiler = device.gpuProfiler;
         if (profiler?.enabled && (profiler.passDetail || Tracing.get(TRACEID_GPU_TIMINGS))) {
@@ -821,8 +1039,10 @@ class MeshletCuller {
      */
     dispatchPhase2() {
         const { device } = this;
+        const swRaster = this._swPhase;
+        const meshletCull = swRaster ? this._sw.cull2 : this.meshletCullPhase2;
 
-        this.meshletCullPhase2.setParameter('hzbTexture', this._hzbTexture ?? this.dummyHzb);
+        meshletCull.setParameter('hzbTexture', this._hzbTexture ?? this.dummyHzb);
         for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
             this.finalizeArgsPhase2.setParameter(DRAW_SLOT_NAMES[b], this._drawSlots[MESHLET_BUCKET_COUNT + b]);
         }
@@ -831,11 +1051,34 @@ class MeshletCuller {
         this.finalizeArgsPhase2.setParameter('dispatchSlot', this._dispatchSlotWrite);
 
         this.resetPhase2.setupDispatch(1);
-        this.meshletCullPhase2.setupDispatch(MESHLET_STRIDED_GROUPS);
+        meshletCull.setupDispatch(MESHLET_STRIDED_GROUPS);
         this.finalizeArgsPhase2.setupDispatch(1);
         this.indexWritePhase2.setupDispatch(MESHLET_STRIDED_GROUPS);
 
-        device.computeDispatch(this._chains.phase2, this._passNames.cullPhase2);
+        device.computeDispatch((swRaster ? this._sw.chains : this._chains).phase2, this._passNames.cullPhase2);
+    }
+
+    /**
+     * Reads back the software work list header into {@link lastSwStats} (encoded now, so it
+     * sees last frame's final values).
+     *
+     * @private
+     */
+    _readSwStats() {
+        const sw = this._sw;
+        if (sw.statsBusy) return;
+        sw.statsBusy = true;
+        sw.readback ??= new WebgpuReadbackPool(this.device);
+        sw.readback.read(sw.list, 0, MESHLET_SW_LIST.HEADER * 4, sw.statsData).then((data) => {
+            sw.statsBusy = false;
+            const stats = this.lastSwStats;
+            stats.clusters = data[MESHLET_SW_LIST.COUNT];
+            stats.phase1 = data[MESHLET_SW_LIST.PHASE1];
+            stats.swTriangles = data[MESHLET_SW_LIST.TRIANGLES];
+            stats.hwTriangles = data[MESHLET_SW_LIST.HW_TRIANGLES];
+        }).catch(() => {
+            sw.statsBusy = false;
+        });
     }
 }
 

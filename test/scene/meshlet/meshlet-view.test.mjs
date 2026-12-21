@@ -3,9 +3,9 @@ import { expect } from 'chai';
 import { makeBucketMaterials, makeComputeDevice, makeViewWorld } from './meshlet-test-utils.mjs';
 import { Vec3 } from '../../../src/core/math/vec3.js';
 import { BoundingBox } from '../../../src/core/shape/bounding-box.js';
-import { BUFFERUSAGE_COPY_SRC } from '../../../src/platform/graphics/constants.js';
+import { BUFFERUSAGE_COPY_SRC, FUNC_EQUAL, STENCILOP_REPLACE, STENCILOP_ZERO } from '../../../src/platform/graphics/constants.js';
 import {
-    CUT_BUDGET, MESHLET_BUCKET_COUNT, MESHLET_COUNTER, MESHLET_COUNTER_U32S, MESHLET_VISIBLE_CELLS_BASE, RECORD_U32S, ROOT_LIST_U32S
+    CUT_BUDGET, MESHLET_BUCKET_COUNT, MESHLET_COLOR_MODE, MESHLET_COUNTER, MESHLET_COUNTER_U32S, MESHLET_VISIBLE_CELLS_BASE, RECORD_U32S, ROOT_LIST_U32S
 } from '../../../src/scene/meshlet/constants.js';
 import { MeshletCullShaders } from '../../../src/scene/meshlet/meshlet-cull-shaders.js';
 import { MeshletShadowView } from '../../../src/scene/meshlet/meshlet-shadow-view.js';
@@ -193,6 +193,113 @@ describe('MeshletView', function () {
         view.destroy();
     });
 
+    it('sizes the index buffer to the hybrid raster\'s hardware subset, and back to the whole cut', async function () {
+        const big = makeWorld(device, { indexCapacity: [400000, 60000, 30000], indexWorst: [4000000, 600000, 300000], indexCeiling: 1e7 });
+        const view = makeView({}, big);
+        let binds = 0;
+        view.culler.bindIndexState = () => binds++;
+        const readback = (hw, extra = {}) => {
+            const data = counters([200000, 20000, 10000], 90);
+            hw.forEach((n, b) => {
+                data[MESHLET_COUNTER.HW_DEMAND_BASE + b] = n;
+            });
+            data[MESHLET_COUNTER.SW_DEMOTED] = extra.demoted ?? 0;
+            data[MESHLET_COUNTER.DROPPED] = extra.dropped ?? 0;
+            view.readbackPool.read = () => Promise.resolve(data);
+        };
+        const full = view.indexBuffer;
+        expect(view.indexAllocations).to.equal(1);
+
+        // entering keeps the buffer until a hybrid frame's demand is read
+        view.applyPendingGrowth(true);
+        expect(view.hwIndexSizing).to.equal(true);
+        expect(view.indexBuffer).to.equal(full);
+        expect(view.hwIndexCapacity).to.deep.equal([400000, 60000, 30000]);
+        // a readback of a hardware frame does not size it
+        readback([0, 0, 0]);
+        view.monitorIndexDemand();
+        await Promise.resolve();
+        view.applyPendingGrowth(true);
+        expect(view.indexBuffer).to.equal(full);
+
+        // a hybrid frame's: each bucket drops to demand * growTo (floored)
+        view.swRaster = true;
+        readback([100000, 10, 9000], { demoted: 3, dropped: 1 });
+        view.monitorIndexDemand();
+        await Promise.resolve();
+        expect(view.lastDemand.hwValid).to.equal(true);
+        expect(view.lastDemand.demoted).to.equal(3);
+        expect(view.lastDemand.dropped).to.equal(1);
+        binds = 0;
+        view.applyPendingGrowth(true);
+        // the floor of buckets 1 and 2 is past the cut's own ranges, which bound them
+        expect(view.hwIndexCapacity).to.deep.equal([160000, 60000, 30000]);
+        expect(view.indexCapacity, 'the cut keeps its capacity').to.deep.equal([400000, 60000, 30000]);
+        expect(view.indexBuffer).to.not.equal(full);
+        expect(view.indexBuffer.numIndices).to.equal(160000 + 60000 + 30000);
+        expect(binds).to.equal(1);
+        expect(view.indexAllocations).to.equal(2);
+
+        // demand rising past growAt grows by the step; within the band nothing moves
+        readback([120000, 10, 9000]);
+        view.monitorIndexDemand();
+        await Promise.resolve();
+        view.applyPendingGrowth(true);
+        expect(view.indexAllocations).to.equal(3);
+        expect(view.hwIndexCapacity[0]).to.be.at.least(192000);
+        readback([130000, 10, 9000]);
+        view.monitorIndexDemand();
+        await Promise.resolve();
+        view.applyPendingGrowth(true);
+        expect(view.indexAllocations).to.equal(3);
+
+        // leaving restores the whole cut's ranges before the frame encodes
+        view.applyPendingGrowth(false);
+        expect(view.hwIndexSizing).to.equal(false);
+        expect(view.hwIndexCapacity).to.equal(view.indexCapacity);
+        expect(view.indexBuffer.numIndices).to.equal(490000);
+        view.destroy();
+    });
+
+    it('shrinks a hardware subset bucket that grew and came back while another stays steady', async function () {
+        const big = makeWorld(device, { indexCapacity: [4000000, 600000, 300000], indexWorst: [4000000, 600000, 300000], indexCeiling: 1e8 });
+        const view = makeView({}, big);
+        view.shrinkFrames = 3;
+        view.swRaster = true;
+        const step = async (hw) => {
+            const data = counters([200000, 20000, 10000], 90);
+            hw.forEach((n, b) => {
+                data[MESHLET_COUNTER.HW_DEMAND_BASE + b] = n;
+            });
+            view.readbackPool.read = () => Promise.resolve(data);
+            view.monitorIndexDemand();
+            await Promise.resolve();
+            view.applyPendingGrowth(true);
+        };
+        // sized tight: the steady masked bucket then sits at 1 / growTo occupancy for good
+        await step([100000, 100000, 100000]);
+        expect(view.hwIndexCapacity).to.deep.equal([160000, 160000, 160000]);
+        // the opaque bucket's demand rises and returns
+        await step([2000000, 100000, 100000]);
+        const grown = view.hwIndexCapacity[0];
+        expect(grown).to.be.at.least(3200000);
+        expect(view.hwIndexCapacity[2], 'a steady bucket keeps its range').to.equal(160000);
+        const allocations = view.indexAllocations;
+        await step([100000, 100000, 100000]);
+        await step([100000, 100000, 100000]);
+        expect(view.hwIndexCapacity[0], 'not before shrinkFrames').to.equal(grown);
+        await step([100000, 100000, 100000]);
+        expect(view.hwIndexCapacity).to.deep.equal([160000, 160000, 160000]);
+        expect(view.indexAllocations).to.equal(allocations + 1);
+        // at its target, a bucket never counts as shrinkable: no further reallocation
+        await step([100000, 100000, 100000]);
+        await step([100000, 100000, 100000]);
+        await step([100000, 100000, 100000]);
+        await step([100000, 100000, 100000]);
+        expect(view.indexAllocations).to.equal(allocations + 1);
+        view.destroy();
+    });
+
     it('records demand from the readback and applies growth only at the top of a frame', async function () {
         const view = makeView();
         const bound = { index: 0, record: 0 };
@@ -212,7 +319,9 @@ describe('MeshletView', function () {
         const before = view.indexBuffer;
         resolveRead();
         await Promise.resolve();
-        expect(view.lastDemand).to.deep.equal({ indices: [250, 10, 10], records: 90, cutQueue: 0 });
+        expect(view.lastDemand).to.deep.equal({
+            indices: [250, 10, 10], records: 90, cutQueue: 0, hwIndices: [0, 0, 0], hwValid: false, demoted: 0, dropped: 0
+        });
         expect(view.indexBuffer, 'no swap from the callback').to.equal(before);
         expect(view.indexDemand()).to.equal(270);
         expect(view.indexPressure()).to.be.closeTo(270 / 100000, 1e-9);
@@ -304,6 +413,54 @@ describe('MeshletView', function () {
         // below the ceiling the buffer grows instead
         view.indexShare = 100000;
         expect(view._resliceBuckets([300, 60, 30])).to.equal(false);
+        view.destroy();
+    });
+
+    it('gates the hybrid raster\'s lit shade by depth unless asked for the stencil, and draws each phase\'s resolves indirectly', function () {
+        const [exportMat, exportMat2, depth] = materials();
+        const [stencil, pick] = materials();
+        const lit = makeWorld(device, {
+            colorMode: MESHLET_COLOR_MODE.LIT,
+            swExportMaterials: [exportMat, exportMat2],
+            litResolveMaterials: { depth, stencil, pick }
+        });
+        const view = makeView({}, lit);
+        const first = view.ensureSwResolve();
+        expect(view.ensureSwResolve(), 'created once').to.equal(first);
+        expect(first.map(mi => mi.material)).to.deep.equal([exportMat, exportMat2]);
+        const last = view.swResolveLast;
+        expect(last).to.have.lengthOf(2);
+
+        // by depth: nothing touches the stencil, as in hardware
+        view.setSwShade(false);
+        expect(last.every(mi => mi.material === depth)).to.equal(true);
+        expect([...first, ...last, ...view.meshInstances].every(mi => !mi.stencilFront && !mi.stencilBack)).to.equal(true);
+
+        // by stencil: the export marks the phase, the buckets and the shade zero it
+        view.setSwShade(true);
+        expect(last.every(mi => mi.material === stencil)).to.equal(true);
+        first.forEach((mi, i) => {
+            expect(mi.stencilFront.ref).to.equal(i + 1);
+            expect(mi.stencilFront.zpass).to.equal(STENCILOP_REPLACE);
+        });
+        last.forEach((mi, i) => {
+            expect(mi.stencilFront.func).to.equal(FUNC_EQUAL);
+            expect(mi.stencilFront.ref).to.equal(i + 1);
+            expect(mi.stencilFront.zpass).to.equal(STENCILOP_ZERO);
+        });
+        expect(view.meshInstances.every(mi => mi.stencilFront?.zpass === STENCILOP_ZERO)).to.equal(true);
+        const params = first[0].stencilFront;
+        view.setSwShade(true);
+        expect(first[0].stencilFront, 'no allocation while the gate holds').to.equal(params);
+        view.setSwShade(false);
+        expect([...first, ...last, ...view.meshInstances].every(mi => !mi.stencilFront)).to.equal(true);
+
+        // a phase's export and shade draw from the slot its software raster args write
+        device.supportsIndirectDraw = true;
+        view.setSwResolveDraw(2, 5);
+        expect(first[1].getDrawCommands(null)?.slotIndex).to.equal(5);
+        expect(last[1].getDrawCommands(null)?.slotIndex).to.equal(5);
+        expect(first[0].getDrawCommands(null)).to.equal(undefined);
         view.destroy();
     });
 

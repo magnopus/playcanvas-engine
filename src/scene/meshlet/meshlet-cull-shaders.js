@@ -8,6 +8,7 @@ import { Texture } from '../../platform/graphics/texture.js';
 import {
     cellCullWGSL, dispatchArgsWGSL, meshletCullWGSL, finalizeArgsWGSL, indexWriteWGSL, resetPhase2WGSL
 } from './shaders/meshlet-cull-wgsl.js';
+import { meshletSwRasterArgsWGSL, meshletSwRasterWGSL } from './shaders/meshlet-sw-raster-wgsl.js';
 
 /**
  * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
@@ -40,6 +41,13 @@ const SHADERS = {
 class MeshletCullShaders {
     /** @type {Shader|null} - Paired sphere overlap on the same cut as the projected pass. */
     sphereReference = null;
+
+    /**
+     * The hybrid raster mode's shaders (see {@link swShaders}), compiled on first use.
+     *
+     * @type {{ cull: Shader, args: Shader, raster: Shader }|null}
+     */
+    _sw = null;
 
     /**
      * @param {GraphicsDevice} device - The graphics device.
@@ -82,7 +90,35 @@ class MeshletCullShaders {
         });
     }
 
+    /**
+     * The shaders of the hybrid raster mode, compiled on first use, so the hardware path never
+     * builds them: the cull variant that sends small clusters to the software work list
+     * (MESHLET_SW_RASTER), the software raster's dispatch args and the rasterizer.
+     *
+     * @returns {{ cull: Shader, args: Shader, raster: Shader }} The shaders.
+     */
+    swShaders() {
+        if (!this._sw) {
+            const device = this.dummyHzb.device;
+            const make = (name, cshader, cdefines) => new Shader(device, {
+                name, shaderLanguage: SHADERLANGUAGE_WGSL, cshader, cdefines
+            });
+            this._sw = {
+                cull: make('MeshletMeshletCullSw', meshletCullWGSL, new Map([['MESHLET_SW_RASTER', '1']])),
+                args: make('MeshletSwRasterArgs', meshletSwRasterArgsWGSL),
+                raster: make('MeshletSwRaster', meshletSwRasterWGSL)
+            };
+        }
+        return this._sw;
+    }
+
     destroy() {
+        if (this._sw) {
+            this._sw.cull.destroy();
+            this._sw.args.destroy();
+            this._sw.raster.destroy();
+            this._sw = null;
+        }
         for (const name of Object.keys(SHADERS)) {
             this[name]?.destroy();
             this[name] = null;
