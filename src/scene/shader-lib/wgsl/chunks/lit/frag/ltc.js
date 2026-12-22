@@ -351,8 +351,9 @@ fn getDiskLightDiffuse(worldNormal: vec3f, viewDir: vec3f, lightDir: vec3f, ligh
 }
 
 fn getSphereLightDiffuse(worldNormal: vec3f, viewDir: vec3f, lightDir: vec3f, lightDirNorm: vec3f) -> f32 {
-    // NB: this could be improved further with distance based wrap lighting
-    let falloff: f32 = dSphereRadius / (dot(lightDir, lightDir) + dSphereRadius);
+    // Projected solid angle for a sphere above the horizon, normalized by pi.
+    // Clamp inside the emitter. The cosine still approximates horizon clipping.
+    let falloff: f32 = min(1.0, dSphereRadius * dSphereRadius / max(dot(lightDir, lightDir), 1e-10));
     return FixNan(getLightDiffuse(worldNormal, viewDir, lightDirNorm) * falloff);
 }
 
