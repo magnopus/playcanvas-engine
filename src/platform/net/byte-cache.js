@@ -66,6 +66,45 @@ class ByteCacheEntry {
     whole = false;
 
     /**
+     * The stored chunks as sorted (first, count) pairs, as the index holds them, or null when they
+     * changed since. A large file has thousands of chunks and few runs of them.
+     *
+     * @type {number[]|null}
+     */
+    runs = null;
+
+    /** @param {number} index - A chunk that is now stored. */
+    addChunk(index) {
+        this.chunks.add(index);
+        this.runs = null;
+    }
+
+    /**
+     * @param {number} index - A chunk that is no longer stored.
+     * @returns {boolean} Whether it was.
+     */
+    deleteChunk(index) {
+        this.runs = null;
+        return this.chunks.delete(index);
+    }
+
+    /** @returns {number[]} The stored chunks as (first, count) pairs. */
+    chunkRuns() {
+        if (!this.runs) {
+            const runs = this.runs = [];
+            for (const index of [...this.chunks].sort((a, b) => a - b)) {
+                const last = runs.length - 2;
+                if (last >= 0 && runs[last] + runs[last + 1] === index) {
+                    runs[last + 1]++;
+                } else {
+                    runs.push(index, 1);
+                }
+            }
+        }
+        return this.runs;
+    }
+
+    /**
      * @param {string} key - The cache key.
      * @param {string} name - The hash of the key.
      */
@@ -283,6 +322,14 @@ class ByteCache {
     _dirty = false;
 
     /**
+     * The index as last written, to tell another tab's from this cache's own.
+     *
+     * @type {string|null}
+     * @private
+     */
+    _written = null;
+
+    /**
      * @type {ReturnType<typeof setTimeout>|null}
      * @private
      */
@@ -409,34 +456,165 @@ class ByteCache {
             return data;
         }
 
-        const reads = [];
-        for (let i = first; i <= last; i++) {
-            reads.push(this.store.read(this._chunkName(entry, i)).catch(() => null));
-        }
-        const parts = await Promise.all(reads);
-
-        // the entry may have been evicted or reset while the reads were in flight
-        if (this._entries.get(entry.key) !== entry) return null;
-
-        const out = new Uint8Array(length);
+        const parts = [];
         const end = offset + length;
         for (let i = first; i <= last; i++) {
-            const part = parts[i - first];
-            if (!part || part.byteLength !== this._chunkLength(entry, i)) {
-                // lost behind our back: another tab evicted it, or the browser cleared storage
-                this._dropChunk(entry, i);
-                return null;
-            }
             const chunkStart = i * chunkSize;
             const from = Math.max(offset, chunkStart);
-            const to = Math.min(end, chunkStart + part.byteLength);
-            out.set(new Uint8Array(part, from - chunkStart, to - from), from - offset);
+            const to = Math.min(end, chunkStart + chunkSize);
+            parts.push({ name: this._chunkName(entry, i), offset: from - chunkStart, length: to - from });
+        }
+        const data = await this.store.readParts(parts, length).catch(() => null);
+
+        // the entry may have been evicted or reset while the read was in flight
+        if (this._entries.get(entry.key) !== entry) return null;
+        if (!data || data.byteLength !== length) {
+            await this._dropLost(entry, first, last);
+            return null;
         }
 
         this._touch(entry);
         this.hits++;
         this.bytesRead += length;
-        return out.buffer;
+        return data;
+    }
+
+    /**
+     * Forgets the chunks of a failed read that are gone: another tab evicted them, or the browser
+     * cleared the storage.
+     *
+     * @param {ByteCacheEntry} entry - The entry.
+     * @param {number} first - First chunk of the read.
+     * @param {number} last - Last chunk of the read.
+     * @private
+     */
+    async _dropLost(entry, first, last) {
+        for (let i = first; i <= last; i++) {
+            const part = await this.store.read(this._chunkName(entry, i)).catch(() => null); // eslint-disable-line no-await-in-loop
+            if (this._entries.get(entry.key) !== entry) return;
+            if (!part || part.byteLength !== this._chunkLength(entry, i)) this._dropChunk(entry, i);
+        }
+    }
+
+    /**
+     * Downloads a byte range into the cache ahead of its use, without returning the bytes. Chunks
+     * already stored or being written are skipped. With a store that has its own thread (an
+     * {@link OpfsByteStore}) the request, the response and the writes all stay off the calling
+     * thread, so this can run while the application renders.
+     *
+     * @param {string} url - The URL to fetch.
+     * @param {number} offset - First byte; the range is widened to whole chunks.
+     * @param {number} length - Byte count.
+     * @param {object} [options] - Options.
+     * @param {string} [options.cacheUrl] - The URL the bytes are cached under. Defaults to `url`.
+     * @param {string|null} [options.credentials] - Fetch credentials mode.
+     * @returns {Promise<number>} The bytes stored. Rejects when a request fails or the server does
+     * not support range requests.
+     */
+    async download(url, offset, length, options = {}) {
+        const { cacheUrl = url, credentials = null } = options;
+        await this.ready;
+        const key = this._disabled ? null : this._key(cacheUrl);
+        if (key === null || length <= 0) return 0;
+        const entry = this._entries.get(key);
+        const { chunkSize } = this;
+        const name = entry?.name ?? hash53(key);
+        const end = entry && entry.size >= 0 ? Math.min(offset + length, entry.size) : offset + length;
+        let stored = 0;
+        let first = -1;
+        const stop = Math.ceil(end / chunkSize);
+        for (let i = Math.floor(offset / chunkSize); i <= stop; i++) {
+            const wanted = i < stop && !entry?.chunks.has(i) && !this._writing.has(`${name}.${i}`);
+            if (wanted && first < 0) first = i;
+            if (!wanted && first >= 0) {
+                stored += await this._downloadChunks(url, key, name, first, i - first, credentials); // eslint-disable-line no-await-in-loop
+                first = -1;
+            }
+        }
+        return stored;
+    }
+
+    /**
+     * Downloads consecutive missing chunks with one request.
+     *
+     * @param {string} url - The URL to fetch.
+     * @param {string} key - The cache key.
+     * @param {string} name - The key's hash.
+     * @param {number} first - First chunk.
+     * @param {number} count - Number of chunks.
+     * @param {string|null} credentials - Fetch credentials mode.
+     * @returns {Promise<number>} The bytes stored.
+     * @private
+     */
+    async _downloadChunks(url, key, name, first, count, credentials) {
+        const { chunkSize } = this;
+        const offset = first * chunkSize;
+        const names = [];
+        for (let i = 0; i < count; i++) names.push(`${name}.${first + i}`);
+
+        if (!this.store.canFetch || names.some(n => this._sweeping.has(n))) {
+            /** @type {RequestInit} */
+            const init = { headers: { Range: `bytes=${offset}-${offset + count * chunkSize - 1}` } };
+            if (credentials) init.credentials = /** @type {RequestCredentials} */ (credentials);
+            const response = await fetch(url, init);
+            if (response.status !== 206) {
+                response.body?.cancel().catch(() => {});
+                throw new Error(`ByteCache: range request answered with status ${response.status}: ${url}`);
+            }
+            const data = new Uint8Array(await response.arrayBuffer());
+            const slices = [];
+            for (let i = 0; i * chunkSize < data.byteLength; i++) {
+                slices.push({ index: first + i, bytes: data.slice(i * chunkSize, (i + 1) * chunkSize) });
+            }
+            const before = this.bytesWritten;
+            await this._store(key, slices, data.byteLength < count * chunkSize ? offset + data.byteLength : -1, '');
+            return this.bytesWritten - before;
+        }
+
+        for (const n of names) this._writing.add(n);
+        try {
+            const { lengths, size } = await this.store.fetchParts(new URL(url, globalThis.document?.baseURI).href, { offset, partSize: chunkSize, names, credentials });
+            // the entry is made, or its size learnt, only now: a failed request leaves no trace
+            await this._store(key, [], size, '');
+            const entry = this._entries.get(key);
+            let stored = 0;
+            for (let i = 0; i < count; i++) {
+                if (!lengths[i]) continue;
+                if (entry && !entry.whole && lengths[i] === this._chunkLength(entry, first + i)) {
+                    if (!entry.chunks.has(first + i)) {
+                        this._addChunk(entry, first + i, lengths[i]);
+                        stored += lengths[i];
+                    }
+                } else if (!entry?.whole) {
+                    this.store.remove(names[i]).catch(() => {});
+                }
+            }
+            this._evict(this.maxBytes);
+            this._scheduleFlush();
+            return stored;
+        } catch (err) {
+            if (/** @type {any} */ (err)?.name === 'QuotaExceededError') this._onWriteError(err);
+            // parts written before the failure are not in the index
+            for (const n of names) this.store.remove(n).catch(() => {});
+            throw err;
+        } finally {
+            for (const n of names) this._writing.delete(n);
+        }
+    }
+
+    /**
+     * Counts a chunk whose write has finished.
+     *
+     * @param {ByteCacheEntry} entry - The entry.
+     * @param {number} index - The chunk.
+     * @param {number} length - Its bytes.
+     * @private
+     */
+    _addChunk(entry, index, length) {
+        entry.addChunk(index);
+        entry.bytes += length;
+        this._totalBytes += length;
+        this.bytesWritten += length;
     }
 
     /**
@@ -883,10 +1061,7 @@ class ByteCache {
             writes.push(write.then(() => {
                 // only count it if the entry survived the write
                 if (this._entries.get(key) === entry && !entry.chunks.has(index)) {
-                    entry.chunks.add(index);
-                    entry.bytes += length;
-                    this._totalBytes += length;
-                    this.bytesWritten += length;
+                    this._addChunk(entry, index, length);
                 } else {
                     this.store.remove(name).catch(() => {});
                 }
@@ -952,6 +1127,7 @@ class ByteCache {
             }
         }
         entry.chunks.clear();
+        entry.runs = null;
         entry.bytes = 0;
         this._dirty = true;
     }
@@ -966,7 +1142,7 @@ class ByteCache {
             // one value: a lost part means the whole file is gone
             this._removeEntry(entry);
             this._scheduleFlush();
-        } else if (entry.chunks.delete(index)) {
+        } else if (entry.deleteChunk(index)) {
             const length = this._chunkLength(entry, index);
             entry.bytes -= length;
             this._totalBytes -= length;
@@ -1039,15 +1215,18 @@ class ByteCache {
     }
 
     /**
+     * @param {string|null} [known] - An index this cache wrote and need not read again.
      * @returns {Promise<{ chunkSize: number, entries: Array<object> }|null>} The stored index, or
-     * null when there is none or it is unreadable.
+     * null when there is none, it is unreadable or it is the known one.
      * @private
      */
-    async _readIndex() {
+    async _readIndex(known = null) {
         const data = await this.store.read(INDEX_NAME);
         if (!data) return null;
         try {
-            const index = JSON.parse(new TextDecoder().decode(data));
+            const json = new TextDecoder().decode(data);
+            if (json === known) return null;
+            const index = JSON.parse(json);
             return index?.version === INDEX_VERSION && Array.isArray(index.entries) ? index : null;
         } catch (err) {
             return null;
@@ -1058,7 +1237,7 @@ class ByteCache {
      * Adds stored entries this cache does not know, and merges the chunks of those it does. The
      * stored index may hold another tab's writes.
      *
-     * @param {Array<{ k: string, n: string, s: number, t: string, c: number[], u: number, w?: number }>} records - Serialized entries.
+     * @param {Array<{ k: string, n: string, s: number, t: string, c?: number[], r?: number[], u: number, w?: number }>} records - Serialized entries.
      * @private
      */
     _adopt(records) {
@@ -1088,13 +1267,19 @@ class ByteCache {
                 continue;
             }
             if (entry.whole) continue;
-            for (const index of record.c) {
+            const adopt = (index) => {
                 if (!entry.chunks.has(index)) {
-                    entry.chunks.add(index);
+                    entry.addChunk(index);
                     const length = this._chunkLength(entry, index);
                     entry.bytes += length;
                     this._totalBytes += length;
                 }
+            };
+            // indices written before runs were introduced list every chunk
+            for (const index of record.c ?? []) adopt(index);
+            const runs = record.r ?? [];
+            for (let i = 0; i < runs.length; i += 2) {
+                for (let index = runs[i]; index < runs[i] + runs[i + 1]; index++) adopt(index);
             }
         }
     }
@@ -1124,7 +1309,7 @@ class ByteCache {
         if (!this._dirty || !this._loaded || this._storeFailed || (this._disabled && !closing)) return;
         this._dirty = false;
         try {
-            const stored = await this._readIndex();
+            const stored = await this._readIndex(this._written);
             if (stored && stored.chunkSize === this.chunkSize) this._adopt(stored.entries);
             this._evict(this.maxBytes);
             this._dirty = false;
@@ -1132,11 +1317,12 @@ class ByteCache {
             const entries = [];
             for (const entry of this._entries.values()) {
                 if (entry.chunks.size) {
-                    entries.push({ k: entry.key, n: entry.name, s: entry.size, t: entry.type, c: entry.whole ? [] : [...entry.chunks], u: entry.used, ...(entry.whole ? { w: 1 } : {}) });
+                    entries.push({ k: entry.key, n: entry.name, s: entry.size, t: entry.type, r: entry.whole ? [] : entry.chunkRuns(), u: entry.used, ...(entry.whole ? { w: 1 } : {}) });
                 }
             }
             const json = JSON.stringify({ version: INDEX_VERSION, chunkSize: this.chunkSize, entries });
             await this.store.write(INDEX_NAME, new TextEncoder().encode(json));
+            this._written = json;
             this._removed.clear();
         } catch (err) {
             Debug.warnOnce('ByteCache: failed to write index', err);

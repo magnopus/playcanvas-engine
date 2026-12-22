@@ -121,12 +121,14 @@ describe('OpfsPackWorker', function () {
      *
      * @param {number} [packBytes] - Pack size.
      * @param {number} [compactMinDead] - Dead bytes below which nothing is compacted.
+     * @param {Function} [fetch] - The worker's fetch.
      * @returns {Promise<{ call: (msg: object) => Promise<any> }>} Sends an operation.
      */
-    const open = async (packBytes = 1 << 20, compactMinDead = 1 << 20) => {
+    const open = async (packBytes = 1 << 20, compactMinDead = 1 << 20, fetch = undefined) => {
         const calls = new Map();
         let nextId = 1;
         const scope = {
+            fetch,
             postMessage(msg) {
                 const call = calls.get(msg.id);
                 calls.delete(msg.id);
@@ -162,6 +164,50 @@ describe('OpfsPackWorker', function () {
         await call({ op: 'remove', name: 'a' });
         expect(await call({ op: 'read', name: 'a' })).to.equal(null);
         expect(await call({ op: 'list' })).to.deep.equal(['b']);
+    });
+
+    it('reads parts of several values into one buffer, or nothing when one is missing', async function () {
+        const { call } = await open();
+        await call({ op: 'write', name: 'a', data: bytes(100, 1) });
+        await call({ op: 'write', name: 'b', data: bytes(50, 2) });
+        const parts = [{ name: 'a', offset: 90, length: 10 }, { name: 'b', offset: 0, length: 5 }];
+        expect(new Uint8Array(await call({ op: 'readParts', parts, length: 15 })))
+        .to.deep.equal(Uint8Array.from([...bytes(100, 1).slice(90), ...bytes(50, 2).slice(0, 5)]));
+        parts[1].name = 'c';
+        expect(await call({ op: 'readParts', parts, length: 15 })).to.equal(null);
+    });
+
+    describe('fetchParts', function () {
+        const FILE = bytes(100, 3);
+        const serve = (status = 206, cut = Infinity) => (url, init) => {
+            const [, a, b] = /bytes=(\d+)-(\d+)/.exec(init.headers.Range);
+            const body = FILE.slice(Number(a), Math.min(Number(b) + 1, FILE.length)).slice(0, cut);
+            return Promise.resolve({
+                status,
+                headers: { get: () => `bytes ${a}-${b}/${FILE.length}` },
+                arrayBuffer: () => Promise.resolve(body.buffer)
+            });
+        };
+
+        it('stores a range in parts, the last cut short by the end of the file', async function () {
+            const { call } = await open(1 << 20, 1 << 20, serve());
+            const result = await call({ op: 'fetchParts', url: 'u', offset: 32, partSize: 32, names: ['p1', 'p2', 'p3', 'p4'] });
+            expect(result).to.deep.equal({ lengths: [32, 32, 4, 0], size: 100 });
+            expect(new Uint8Array(await call({ op: 'read', name: 'p2' }))).to.deep.equal(FILE.slice(64, 96));
+            expect(new Uint8Array(await call({ op: 'read', name: 'p3' }))).to.deep.equal(FILE.slice(96));
+        });
+
+        it('stores nothing from a server that ignores ranges or a response cut short', async function () {
+            const failure = async (fetch) => {
+                const { call } = await open(1 << 20, 1 << 20, fetch);
+                const error = await call({ op: 'fetchParts', url: 'u', offset: 0, partSize: 32, names: ['p0', 'p1'] }).then(() => null, err => err);
+                expect(await call({ op: 'list' })).to.deep.equal([]);
+                closePage();
+                return error;
+            };
+            expect((await failure(serve(200))).name).to.equal('RangeRequestError');
+            expect((await failure(serve(206, 40))).message).to.contain('short response');
+        });
     });
 
     it('hands a lent buffer straight back, ahead of the writes queued before it, and stores it', async function () {

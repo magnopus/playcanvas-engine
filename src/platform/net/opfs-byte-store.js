@@ -100,18 +100,23 @@ function OpfsPackWorker(scope, packBytes, compactMinDead = 256 * 1024 * 1024) {
     };
 
     const scan = (pack) => {
-        const head = new Uint8Array(HEADER);
+        // most names fit in one read with the header, halving the reads of a large cache's open
+        const head = new Uint8Array(HEADER + 48);
         const view = new DataView(head.buffer);
         let pos = 0;
         while (pos + HEADER <= pack.size) {
-            if (!readFully(pack.handle, head, pos) || view.getUint32(0, true) !== MAGIC) break;
+            const available = Math.min(head.byteLength, pack.size - pos);
+            if (!readFully(pack.handle, head.subarray(0, available), pos) || view.getUint32(0, true) !== MAGIC) break;
             const flags = view.getUint16(4, true);
             const nameLength = view.getUint16(6, true);
             const length = view.getUint32(8, true) + view.getUint32(12, true) * 4294967296;
             const end = pos + HEADER + nameLength + length;
             if (end > pack.size) break;
-            const nameBytes = new Uint8Array(nameLength);
-            if (!readFully(pack.handle, nameBytes, pos + HEADER)) break;
+            let nameBytes = head.subarray(HEADER, HEADER + nameLength);
+            if (nameBytes.byteLength < nameLength) {
+                nameBytes = new Uint8Array(nameLength);
+                if (!readFully(pack.handle, nameBytes, pos + HEADER)) break;
+            }
             const name = decoder.decode(nameBytes);
             if (flags & TOMBSTONE) {
                 forget(name);
@@ -275,6 +280,17 @@ function OpfsPackWorker(scope, packBytes, compactMinDead = 256 * 1024 * 1024) {
             const buffer = new ArrayBuffer(msg.length);
             return readFully(entry.pack.handle, new Uint8Array(buffer), entry.offset + msg.offset) ? buffer : null;
         },
+        readParts: (msg) => {
+            const buffer = new ArrayBuffer(msg.length);
+            let at = 0;
+            for (const { name, offset, length } of msg.parts) {
+                const entry = entries.get(name);
+                if (!entry || offset + length > entry.length) return null;
+                if (!readFully(entry.pack.handle, new Uint8Array(buffer, at, length), entry.offset + offset)) return null;
+                at += length;
+            }
+            return buffer;
+        },
         write: async (msg) => {
             const written = await append(msg.name, msg.data, 0);
             remember(msg.name, written.pack, written.offset, written.length);
@@ -300,6 +316,37 @@ function OpfsPackWorker(scope, packBytes, compactMinDead = 256 * 1024 * 1024) {
         }
     };
 
+    // Downloads a range and stores it in parts. The request runs outside the operation chain and
+    // each part is written as an operation of its own, so reads queued meanwhile wait for one
+    // part's write at most.
+    const fetchParts = async ({ url, offset, partSize, names, credentials }) => {
+        const end = offset + partSize * names.length;
+        const init = { headers: { Range: `bytes=${offset}-${end - 1}` } };
+        if (credentials) init.credentials = credentials;
+        const response = await scope.fetch(url, init);
+        if (response.status !== 206) {
+            // a whole file in answer to a range is not worth downloading for one part of it
+            response.body?.cancel().catch(() => {});
+            const error = new Error(`OpfsByteStore: range request answered with status ${response.status}: ${url}`);
+            error.name = 'RangeRequestError';
+            throw error;
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const total = /\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '');
+        const size = total ? Number(total[1]) : -1;
+        // a body shorter than asked for is only complete when it ends where the file does
+        if (bytes.byteLength !== end - offset && offset + bytes.byteLength !== size) {
+            throw new Error(`OpfsByteStore: short response: ${url}`);
+        }
+        const lengths = [];
+        for (let i = 0; i < names.length; i++) {
+            const data = bytes.subarray(i * partSize, (i + 1) * partSize);
+            lengths.push(data.byteLength);
+            if (data.byteLength) await serial(() => ops.write({ name: names[i], data })); // eslint-disable-line no-await-in-loop
+        }
+        return { lengths, size };
+    };
+
     scope.onmessage = (event) => {
         const msg = event.data;
         if (msg.returnId) {
@@ -309,7 +356,7 @@ function OpfsPackWorker(scope, packBytes, compactMinDead = 256 * 1024 * 1024) {
             msg.data = new Uint8Array(lent.slice(0));
             scope.postMessage({ id: msg.returnId, result: lent }, [lent]);
         }
-        serial(() => ops[msg.op](msg)).then((result) => {
+        (msg.op === 'fetchParts' ? fetchParts(msg) : serial(() => ops[msg.op](msg))).then((result) => {
             scope.postMessage({ id: msg.id, result }, result instanceof ArrayBuffer ? [result] : []);
         }, (error) => {
             scope.postMessage({ id: msg.id, error: { name: error?.name ?? 'Error', message: String(error?.message ?? error) } });
@@ -456,6 +503,20 @@ class OpfsByteStore extends ByteStore {
         } catch (err) {
             return null;
         }
+    }
+
+    readParts(parts, length) {
+        if (!this._worker) return super.readParts(parts, length);
+        return this._call({ op: 'readParts', parts, length }).catch(() => null);
+    }
+
+    get canFetch() {
+        return !!this._worker;
+    }
+
+    fetchParts(url, options) {
+        if (!this._worker) return super.fetchParts(url, options);
+        return this._call({ op: 'fetchParts', url, ...options });
     }
 
     writeLent(name, buffer) {

@@ -26,7 +26,9 @@
 //   ?vsmRaster=hardware        rasterize virtual shadow pages with indexed draws (default: compute)
 //   ?stencil=1                 give the scene target a stencil buffer and gate the hybrid raster's
 //                              lit resolve by stencil, not by an EQUAL depth test
-//   ?cache=1                   keep fetched bytes in an OPFS cache (a reload reads from disk)
+//   ?cache=0                   do not keep fetched bytes in an OPFS cache
+//   ?cacheGiB=<n>              the cache's size limit (default 20; the whole scene is about 45)
+//   ?prefetch=0                do not download geometry around the camera into the cache ahead of use
 //   ?textures=0                skip the streamed textures, geometry only
 //   ?threshold=<px>            DAG LOD error threshold in pixels (default 1)
 //   ?minTriangle=<px>          solids stop refining below this triangle size (default 1.5, 0 = off)
@@ -148,14 +150,16 @@ app.init(options);
 // ?benchmark=load: records the load timeline, see load-benchmark.mjs
 const loadProbe = params.get('benchmark') === 'load' ? startLoadProbe(app, params) : null;
 
-// ?cache=1 keeps fetched bytes in an OPFS cache, so a reload reads them from disk. The cap is
-// above the default 2 GiB: the whole scene is about 5.5 GB.
-if (params.get('cache') === '1') {
+// Fetched bytes are kept in an OPFS cache, so a reload, or a page that left the pool, reads them from
+// disk. While the network is idle the geometry around the camera is downloaded into it too. The whole
+// scene is about 45 GB (5 of it the containers). The default keeps the most visible third of the pages,
+// which covers over 90% of what other views across the scene need.
+if (params.get('cache') !== '0' && OpfsByteStore.isSupported()) {
     // ?cacheChunk=<KiB> sets the storage granularity (default 256); a larger chunk is fewer file
     // operations per read, but a cold fetch is widened to whole chunks
     const chunkKiB = Number(params.get('cacheChunk')) || 256;
     const byteCache = new ByteCache(new OpfsByteStore(`zorah-${chunkKiB}`), {
-        maxBytes: 12 * 1024 * 1024 * 1024,
+        maxBytes: (Number(params.get('cacheGiB')) || 20) * 1024 * 1024 * 1024,
         chunkSize: chunkKiB * 1024,
         // whole files (the containers, the HDRI) are stored as one value each rather than as
         // chunks, so a container is read back in one read instead of ~80
@@ -163,6 +167,9 @@ if (params.get('cache') === '1') {
     });
     app.loader.byteCache = byteCache;
     app.systems.meshlet.byteCache = byteCache;
+    if (params.get('prefetch') !== '0') app.systems.meshlet.prefetchBytes = Infinity;
+    // ask the browser not to evict it under storage pressure
+    navigator.storage.persist?.().catch(() => {});
 }
 app.setCanvasFillMode(FILLMODE_FILL_WINDOW);
 app.setCanvasResolution(RESOLUTION_AUTO);
@@ -669,7 +676,8 @@ data.set('data', {
     statsRoots: '',
     statsDemand: '',
     statsPressure: '',
-    statsPages: ''
+    statsPages: '',
+    statsDisk: ''
 });
 app.systems.meshlet.dagPixelThreshold = data.get('data.threshold');
 app.systems.meshlet.minTrianglePixels = data.get('data.minTriangle');
@@ -802,6 +810,13 @@ app.on('update', () => {
         'data.statsPages',
         `${count(budget.resident)} of ${count(budget.slots)} resident, ${budget.missing} missing, ` +
             `${budget.rootShortfall} root short`
+    );
+    const cache = app.systems.meshlet.byteCache;
+    const { active, sceneBytes } = app.systems.meshlet.prefetchStatus;
+    const gb = (/** @type {number} */ n) => (n / 1e9).toFixed(1);
+    data.set(
+        'data.statsDisk',
+        cache ? `${gb(cache.totalBytes)} GB stored of ${sceneBytes ? gb(sceneBytes) : '?'} GB${active ? ', downloading' : ''}` : 'off'
     );
     const shadowStats = shadowDemand ? ` | ${shadowDemand.label}` : '';
     data.set(

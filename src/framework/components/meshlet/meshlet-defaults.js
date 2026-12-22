@@ -20,6 +20,7 @@ const MESHLET_DEFAULTS = {
     preallocatePagePool: false,
 
     // pipeline settings, owned by the director group
+    prefetchBytes: 0,
     maxConcurrentFetches: MAX_CONCURRENT_FETCHES,
     dagPixelThreshold: D.dagPixelThreshold,
     rootHysteresis: D.rootHysteresis,

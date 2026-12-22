@@ -164,6 +164,9 @@ export function Controls({ observer }) {
             <LabelGroup text='Pages'>
                 <Label binding={new BindingTwoWay()} link={{ observer, path: 'data.statsPages' }} />
             </LabelGroup>
+            <LabelGroup text='On disk'>
+                <Label binding={new BindingTwoWay()} link={{ observer, path: 'data.statsDisk' }} />
+            </LabelGroup>
         </Panel>
     );
 }

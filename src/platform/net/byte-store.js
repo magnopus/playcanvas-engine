@@ -57,6 +57,56 @@ class ByteStore {
     }
 
     /**
+     * Reads parts of several values into one buffer. The base implementation makes one
+     * {@link ByteStore#readRange} call per part; a store with its own thread assembles them there.
+     *
+     * @param {{ name: string, offset: number, length: number }[]} parts - The parts, laid out one
+     * after the other in the result.
+     * @param {number} length - Total bytes of the parts.
+     * @returns {Promise<ArrayBuffer|null>} The bytes, or null when any part is not stored.
+     */
+    async readParts(parts, length) {
+        const reads = await Promise.all(parts.map(part => this.readRange(part.name, part.offset, part.length)));
+        if (reads.length === 1) return reads[0];
+        const out = new Uint8Array(length);
+        let at = 0;
+        for (const data of reads) {
+            if (!data) return null;
+            out.set(new Uint8Array(data), at);
+            at += data.byteLength;
+        }
+        return out.buffer;
+    }
+
+    /**
+     * Whether {@link ByteStore#fetchParts} is available.
+     *
+     * @type {boolean}
+     */
+    get canFetch() {
+        return false;
+    }
+
+    /**
+     * Downloads a byte range of a URL straight into the store, cut into equal parts of which the
+     * last may be shorter, without the bytes passing through the calling thread. Only stores that
+     * report {@link ByteStore#canFetch} implement it.
+     *
+     * @param {string} url - The absolute URL.
+     * @param {object} options - What to fetch and where to store it.
+     * @param {number} options.offset - First byte.
+     * @param {number} options.partSize - Bytes per part.
+     * @param {string[]} options.names - The name to store each part under, in order.
+     * @param {string|null} [options.credentials] - Fetch credentials mode.
+     * @returns {Promise<{ lengths: number[], size: number }>} The bytes stored per part (0 for one
+     * past the end of the file) and the file's total size, or -1 when the server did not say.
+     * Rejects when the request or a write fails; parts may have been stored by then.
+     */
+    fetchParts(url, options) {
+        return Promise.reject(new Error('ByteStore: fetchParts is not supported'));
+    }
+
+    /**
      * Writes a very large value. The store should write it in steps that yield to the event loop
      * rather than copy it at once, and the value only counts as stored when the promise resolves.
      * The caller must leave `data` attached (not transfer its buffer) until then. The base
