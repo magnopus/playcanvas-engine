@@ -536,6 +536,33 @@ class MeshletDirectorGroup {
         return this._settings.occlusionAdmission;
     }
 
+    /** @type {number} */
+    set occludedThresholdScale(value) {
+        this._set('occludedThresholdScale', value);
+    }
+
+    get occludedThresholdScale() {
+        return this._settings.occludedThresholdScale;
+    }
+
+    /** @type {number} */
+    set minTrianglePixels(value) {
+        this._set('minTrianglePixels', value);
+    }
+
+    get minTrianglePixels() {
+        return this._settings.minTrianglePixels;
+    }
+
+    /** @type {number} */
+    set minTriangleMaxError(value) {
+        this._set('minTriangleMaxError', value);
+    }
+
+    get minTriangleMaxError() {
+        return this._settings.minTriangleMaxError;
+    }
+
     /** @type {CameraComponent[]} */
     set cameras(value) {
         this._set('cameras', value ?? []);

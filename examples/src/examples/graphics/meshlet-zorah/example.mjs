@@ -29,6 +29,7 @@
 //   ?cache=1                   keep fetched bytes in an OPFS cache (a reload reads from disk)
 //   ?textures=0                skip the streamed textures, geometry only
 //   ?threshold=<px>            DAG LOD error threshold in pixels (default 1)
+//   ?minTriangle=<px>          solids stop refining below this triangle size (default 1.5, 0 = off)
 //   ?worldMeshlets=<millions>  most meshlets per world (default 12); smaller splits into more worlds
 //   ?basisWorkers=<n>          texture transcode workers (default min(cores - 1, 8))
 
@@ -179,8 +180,14 @@ app.systems.meshlet.maxFineTextureSize = Number(params.get('maxTex')) || 4096;
 if (params.get('worldMeshlets')) {
     app.systems.meshlet.maxWorldMeshlets = Number(params.get('worldMeshlets')) * 1024 * 1024;
 }
+// growing a pool of gigabytes stalls frames for hundreds of milliseconds: take it all at load
+app.systems.meshlet.preallocatePagePool = params.get('prealloc') !== '0';
 app.systems.meshlet.occlusion = true;
 app.systems.meshlet.cssPixels = true;
+// Zorah's solids are dense enough that error alone draws most of them with triangles far smaller
+// than a pixel. Stopping at a triangle size instead pays for one error threshold for everything,
+// finer than the solids' default of four times the foliage's, which keeps near surfaces crisp.
+app.systems.meshlet.bucketThresholdScales = [1, 1, 1];
 app.systems.meshlet.deferRebuildWhileLoading = true;
 // the experimental software rasterizer for small clusters; ?raster=hardware turns it off
 app.systems.meshlet.rasterMode = params.get('raster') === 'hardware' ? 'hardware' : 'hybrid';
@@ -645,6 +652,7 @@ app.on('postrender', () => {
 
 data.set('data', {
     threshold: Number(params.get('threshold')) || 1,
+    minTriangle: Number(params.get('minTriangle') ?? 1.5) || 0,
     sunIntensity: sun.light.intensity,
     skyIntensity: app.scene.skyboxIntensity,
     shadows: params.get('shadows') !== '0',
@@ -664,9 +672,13 @@ data.set('data', {
     statsPages: ''
 });
 app.systems.meshlet.dagPixelThreshold = data.get('data.threshold');
+app.systems.meshlet.minTrianglePixels = data.get('data.minTriangle');
 
 data.on('data.threshold:set', (/** @type {number} */ value) => {
     app.systems.meshlet.dagPixelThreshold = value;
+});
+data.on('data.minTriangle:set', (/** @type {number} */ value) => {
+    app.systems.meshlet.minTrianglePixels = value;
 });
 data.on('data.sunIntensity:set', (/** @type {number} */ value) => {
     sun.light.intensity = value;

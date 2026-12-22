@@ -34,6 +34,7 @@ import { MeshletTextures, MESHLET_TEX_FAMILIES } from './textures/meshlet-textur
 
 /**
  * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
+ * @import { WebgpuWritePool } from '../../platform/graphics/webgpu/webgpu-write-pool.js'
  * @import { Material } from '../materials/material.js'
  * @import { StandardMaterial } from '../materials/standard-material.js'
  * @import { MeshletFetchScheduler } from './streaming/meshlet-fetch-scheduler.js'
@@ -662,6 +663,21 @@ class MeshletWorld {
     maxInstallBytesPerFrame = 4 * 1024 * 1024;
 
     /**
+     * Allocates the page pool at its full budget when the world is built instead of growing it on
+     * demand. Growing a pool of gigabytes stalls rendering for hundreds of milliseconds.
+     *
+     * @type {boolean}
+     */
+    preallocatePagePool = false;
+
+    /**
+     * Stages the residency's page uploads. Null writes them through the queue.
+     *
+     * @type {WebgpuWritePool|null}
+     */
+    pageWrites = null;
+
+    /**
      * Optional starting size of the GPU-written draw index buffer, in indices (0 = exact worst
      * case: the sum of every instance's meshlet corners). The worst case is unreachable for any
      * real camera - the DAG cut bounds the drawn set by screen area - so large worlds and heavy
@@ -1071,7 +1087,7 @@ class MeshletWorld {
             Debug.warnOnce(`MeshletWorld: page pool of ${limit} pages (${(limit * pageSize / BYTES_PER_MB).toFixed(0)} MB) exceeds the device buffer limit; clamped to ${maxSlots} pages.`);
             limit = maxSlots;
         }
-        let poolSlots = this.streamed ?
+        let poolSlots = this.streamed && !this.preallocatePagePool ?
             Math.min(limit, Math.max(POOL_GROW_MIN_SLOTS, (this.rootPages?.length ?? 0) + DEMAND_SLOT_RESERVE)) :
             limit;
 
@@ -1626,6 +1642,8 @@ class MeshletWorld {
         // (a last step of a few hundred slots still copies the whole pool)
         if (Math.ceil(slots * POOL_GROW_FACTOR) >= limit) slots = limit;
         if (slots <= current) return current;
+        // staged page writes name the old buffer
+        this.pageWrites?.flush();
         const device = this.device;
         const old = this.pagePool;
         const pool = new StorageBuffer(device, slots * this.pageSizeBytes, BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);

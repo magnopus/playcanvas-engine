@@ -67,7 +67,7 @@ const MIN_INDIRECT_DISPATCH_SLOTS = 1024;
 
 // World settings a rebuild carries into the fresh world.
 const WORLD_SETTINGS = [
-    'poolBytes', 'texturePoolBytes', 'maxFineTextureSize', 'maxInstallBytesPerFrame', 'initialIndices',
+    'poolBytes', 'texturePoolBytes', 'maxFineTextureSize', 'maxInstallBytesPerFrame', 'preallocatePagePool', 'initialIndices',
     'initialRecords', 'indexBudgetFraction', 'rootBudgetFraction'
 ];
 
@@ -81,6 +81,9 @@ const MESHLET_DIRECTOR_SETTINGS = Object.freeze({
     dagPixelThreshold: 2,
     occlusionEnabled: true,
     occlusionAdmission: true,
+    occludedThresholdScale: 4,
+    minTrianglePixels: 0,
+    minTriangleMaxError: 16,
     shadowsEnabled: false,
     shadowThresholdScale: 4,
     rootMinPixels: 3,
@@ -853,6 +856,8 @@ class MeshletDirector {
         this.pixelScale = cssHeight > 0 ? Math.max(viewportHeight / cssHeight, 1) : 1;
         const culler = view.culler;
         culler.dagPixelThreshold = this.dagPixelThreshold * this.pixelScale;
+        culler.minTrianglePixels = this.minTrianglePixels;
+        culler.minTriangleMaxError = this.minTriangleMaxError * this.pixelScale;
         culler.rootMinPixels = this.rootMinPixels * this.pixelScale;
         culler.rootHysteresis = this.rootHysteresis;
         culler.bucketThresholdScales = this.bucketThresholdScales;
@@ -916,6 +921,7 @@ class MeshletDirector {
         }
         view.culler.twoPhase = useOcclusion;
         view.culler.occlusionAdmission = this.occlusionAdmission;
+        view.culler.occludedThresholdScale = this.occludedThresholdScale;
         view.culler.viewDir = cameraComponent.entity.forward;
         view.useOcclusion = useOcclusion;
         return useOcclusion;
@@ -1331,6 +1337,35 @@ class MeshletDirector {
      * @type {boolean}
      */
     occlusionAdmission = MESHLET_DIRECTOR_SETTINGS.occlusionAdmission;
+
+    /**
+     * Multiplier on {@link dagPixelThreshold} for geometry wholly hidden behind last frame's depth,
+     * so the cut does not refine, stream or spend its budget on it at full detail. Higher values
+     * save more, but geometry that comes into view shows that much coarser for a frame, or until
+     * its pages stream in. 1 turns it off. Only applies while {@link occlusionAdmission} does.
+     *
+     * @type {number}
+     */
+    occludedThresholdScale = MESHLET_DIRECTOR_SETTINGS.occludedThresholdScale;
+
+    /**
+     * Triangle size below which opaque single-sided geometry does not refine, while its
+     * error is under {@link minTriangleMaxError}: the side, in render target pixels, of a square with a triangle's mean area. Error
+     * alone keeps refining dense distant surfaces into triangles smaller than a pixel. With
+     * this set, {@link dagPixelThreshold} can be finer for near surfaces. 0 turns it off.
+     *
+     * @type {number}
+     */
+    minTrianglePixels = MESHLET_DIRECTOR_SETTINGS.minTrianglePixels;
+
+    /**
+     * Error in pixels, measured like {@link dagPixelThreshold}, above which geometry refines
+     * however small its triangles are (see {@link minTrianglePixels}). Small triangles with a
+     * large error are what heavy simplification leaves of thin or ornate shapes.
+     *
+     * @type {number}
+     */
+    minTriangleMaxError = MESHLET_DIRECTOR_SETTINGS.minTriangleMaxError;
 
     /**
      * Whether a camera's CameraFrame should render the scene depth for the meshlet HZB: occlusion

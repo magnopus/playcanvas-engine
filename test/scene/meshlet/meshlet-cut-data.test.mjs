@@ -59,12 +59,14 @@ describe('meshlet replacement groups', function () {
         try {
             // Word 0 is the instance's root offset; group 4 starts at word 1 and replaces
             // coarse members 4 (under root 8) and 5 (under root 9) with 0 and 1. The header
-            // carries the group's shared bounds, error and level after its costs. Its children
+            // carries the group's shared bounds, error, level and triangle size after its costs. Its children
             // follow its (empty) owned task list: each born in no group, alone on its page.
             const one = new Uint32Array(new Float32Array([1]).buffer)[0];
-            const words = Array.from(cut.groups.impl.words.slice(1, 29));
+            const words = Array.from(cut.groups.impl.words.slice(1, 30));
+            // both members have a unit sphere and one triangle: the side of a disc's area
+            const size = new Uint32Array(new Float32Array([Math.sqrt(Math.PI)]).buffer)[0];
             expect(words).to.deep.equal([
-                4, 2, 21, 2, 12, 6, 2, 2, 0, 0, 0, one, one, 1,
+                4, 2, 22, 2, 12, 6, 2, 2, 0, 0, 0, one, one, 1, size,
                 8, 3, 1, 9, 3, 1,
                 0, 1,
                 0,

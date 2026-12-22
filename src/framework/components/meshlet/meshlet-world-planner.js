@@ -41,6 +41,7 @@ import { CUT_BYTES_PER_MESHLET } from '../../../scene/meshlet/meshlet-world-budg
  * @property {number} maxFineTextureSize - Largest texture size streamed at full resolution.
  * @property {number} maxDrawIndices - Draw index buffer ceiling, 0 for none.
  * @property {number} maxWorldMeshlets - The most meshlets one world holds.
+ * @property {boolean} [preallocatePagePool] - Allocate each page pool at its full budget at once.
  * @ignore
  */
 
@@ -209,6 +210,7 @@ const applyWorldSettings = (world, settings, poolBytes, texturePoolBytes) => {
     world.poolBytes = poolBytes;
     world.texturePoolBytes = texturePoolBytes;
     world.maxFineTextureSize = settings.maxFineTextureSize;
+    world.preallocatePagePool = settings.preallocatePagePool ?? false;
     world.initialIndices = INITIAL_DRAW_INDICES;
     world.maxIndices = settings.maxDrawIndices;
 };

@@ -17,6 +17,7 @@ const MESHLET_DEFAULTS = {
     maxFineTextureSize: 2048,
     maxDrawIndices: 0,
     maxWorldMeshlets: 12 * 1024 * 1024,
+    preallocatePagePool: false,
 
     // pipeline settings, owned by the director group
     maxConcurrentFetches: MAX_CONCURRENT_FETCHES,
@@ -26,6 +27,9 @@ const MESHLET_DEFAULTS = {
     bucketRootMinScales: D.bucketRootMinScales,
     occlusion: D.occlusionEnabled,
     occlusionAdmission: D.occlusionAdmission,
+    occludedThresholdScale: D.occludedThresholdScale,
+    minTrianglePixels: D.minTrianglePixels,
+    minTriangleMaxError: D.minTriangleMaxError,
     shadows: D.shadowsEnabled,
     shadowThresholdScale: D.shadowThresholdScale,
     rootMinPixels: D.rootMinPixels,

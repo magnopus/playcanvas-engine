@@ -174,7 +174,8 @@ class MeshletComponentSystem extends ComponentSystem {
         texturePoolBytes: MESHLET_DEFAULTS.texturePoolBytes,
         maxFineTextureSize: MESHLET_DEFAULTS.maxFineTextureSize,
         maxDrawIndices: MESHLET_DEFAULTS.maxDrawIndices,
-        maxWorldMeshlets: MESHLET_DEFAULTS.maxWorldMeshlets
+        maxWorldMeshlets: MESHLET_DEFAULTS.maxWorldMeshlets,
+        preallocatePagePool: MESHLET_DEFAULTS.preallocatePagePool
     };
 
     /**
@@ -499,6 +500,27 @@ class MeshletComponentSystem extends ComponentSystem {
     }
 
     /**
+     * Sets whether the geometry pool is allocated at its full budget when the scene is built. By
+     * default it starts small and grows with what is streamed, which saves memory in scenes that
+     * use little of {@link poolBytes}, but each step to a pool of gigabytes stalls rendering for a
+     * few hundred milliseconds. Set it before adding content. Defaults to false.
+     *
+     * @type {boolean}
+     */
+    set preallocatePagePool(value) {
+        this._setWorldSetting('preallocatePagePool', !!value);
+    }
+
+    /**
+     * Gets whether the geometry pool is allocated at its full budget when the scene is built.
+     *
+     * @type {boolean}
+     */
+    get preallocatePagePool() {
+        return this._worldSettings.preallocatePagePool;
+    }
+
+    /**
      * Sets the screen-space error threshold in pixels for the DAG LOD cut, scaled per draw bucket
      * by {@link bucketThresholdScales}. Defaults to 2.
      *
@@ -619,6 +641,68 @@ class MeshletComponentSystem extends ComponentSystem {
      */
     get occlusionAdmission() {
         return this._group?.occlusionAdmission ?? MESHLET_DEFAULTS.occlusionAdmission;
+    }
+
+    /**
+     * Sets the multiplier on {@link dagPixelThreshold} for geometry wholly hidden behind last
+     * frame's depth, so the cut does not refine, stream or spend its budget on it at full detail. Higher values
+     * save more, but geometry that comes into view shows that much coarser for a frame, or until
+     * its pages stream in. 1 turns it off. Only applies while {@link occlusionAdmission} does.
+     *
+     * @type {number}
+     */
+    set occludedThresholdScale(value) {
+        if (this.group) this.group.occludedThresholdScale = value;
+    }
+
+    /**
+     * Gets the multiplier on the pixel threshold of hidden geometry.
+     *
+     * @type {number}
+     */
+    get occludedThresholdScale() {
+        return this._group?.occludedThresholdScale ?? MESHLET_DEFAULTS.occludedThresholdScale;
+    }
+
+    /**
+     * Sets the triangle size, in render target pixels, below which opaque single-sided geometry
+     * does not refine (the side of a square with a triangle's mean area), while its error is
+     * under {@link minTriangleMaxError}.
+     * Error alone keeps refining dense distant surfaces into triangles smaller than a pixel.
+     * With this set, {@link dagPixelThreshold} can be finer for near surfaces. 0 turns it off.
+     *
+     * @type {number}
+     */
+    set minTrianglePixels(value) {
+        if (this.group) this.group.minTrianglePixels = value;
+    }
+
+    /**
+     * Gets the triangle size below which opaque single-sided geometry does not refine.
+     *
+     * @type {number}
+     */
+    get minTrianglePixels() {
+        return this._group?.minTrianglePixels ?? MESHLET_DEFAULTS.minTrianglePixels;
+    }
+
+    /**
+     * Sets the error in pixels, measured like {@link dagPixelThreshold}, above which geometry
+     * refines however small its triangles are (see {@link minTrianglePixels}). Defaults to 16.
+     *
+     * @type {number}
+     */
+    set minTriangleMaxError(value) {
+        if (this.group) this.group.minTriangleMaxError = value;
+    }
+
+    /**
+     * Gets the error above which geometry refines however small its triangles are.
+     *
+     * @type {number}
+     */
+    get minTriangleMaxError() {
+        return this._group?.minTriangleMaxError ?? MESHLET_DEFAULTS.minTriangleMaxError;
     }
 
     /**
