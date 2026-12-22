@@ -28,6 +28,7 @@ import { CUT_BYTES_PER_MESHLET } from '../../../scene/meshlet/meshlet-world-budg
  * @property {MeshletResourceGroup[]} groups - The world's resource groups.
  * @property {number} poolBytes - The world's share of the geometry budget.
  * @property {number} texturePoolBytes - The world's share of the texture budget.
+ * @property {string} materialType - Shader family captured at build time.
  * @property {string} settings - The world settings key (see {@link worldSettingsKey}).
  * @ignore
  */
@@ -128,7 +129,7 @@ const worldSettingsKey = settings => `${settings.poolBytes}|${settings.texturePo
  */
 const canKeepPartition = (previous, next, director) => {
     if (!previous || !director.world.finalized) return false;
-    if (previous.settings !== next.settings) return false;
+    if (previous.materialType !== next.materialType || previous.settings !== next.settings) return false;
     if (previous.groups.length !== next.groups.length) return false;
     for (let i = 0; i < next.groups.length; i++) {
         const a = previous.groups[i], b = next.groups[i];
@@ -141,7 +142,7 @@ const canKeepPartition = (previous, next, director) => {
 };
 
 /**
- * Plans the worlds for a set of resource groups. The groups are packed into worlds in order,
+ * Plans the worlds for a set of resource groups. Each shader family packs its own worlds in placement order,
  * starting a new world when the next resource would take the current one past the meshlet
  * limit; a resource larger than the limit gets a world of its own. Each world's budget share is
  * its fraction of the scene's meshlets (textured meshlets for the texture pool): the fixed
@@ -157,17 +158,26 @@ const canKeepPartition = (previous, next, director) => {
  * @ignore
  */
 const planWorlds = (groups, settings, limit, previous, directors) => {
-    const partitions = [{ groups: [], meshlets: 0, texturedMeshlets: 0 }];
+    // One indirect draw may span resources but cannot switch shaders. Keep the most
+    // recent world per family so interleaved A/B/A placements still take two directors.
+    // All directors stay in the camera's shared depth, HZB and two draw phases.
+    const partitions = [];
+    const active = new Map();
     for (const group of groups) {
-        const meshlets = group.resource.totalMeshlets;
-        let partition = partitions[partitions.length - 1];
-        if (partition.groups.length && partition.meshlets + meshlets > limit) {
-            partition = { groups: [], meshlets: 0, texturedMeshlets: 0 };
+        const { totalMeshlets: meshlets, materialType = 'standard' } = group.resource;
+        let partition = active.get(materialType);
+        if (!partition || partition.meshlets + meshlets > limit) {
+            partition = { materialType, groups: [], meshlets: 0, texturedMeshlets: 0 };
+            active.set(materialType, partition);
             partitions.push(partition);
         }
         partition.groups.push(group);
         partition.meshlets += meshlets;
         if (group.resource.textureManifest) partition.texturedMeshlets += meshlets;
+    }
+    // The empty scene retains the system's initial director.
+    if (!partitions.length) {
+        partitions.push({ materialType: 'standard', groups: [], meshlets: 0, texturedMeshlets: 0 });
     }
     let totalMeshlets = 0;
     let totalTextured = 0;
@@ -186,6 +196,7 @@ const planWorlds = (groups, settings, limit, previous, directors) => {
             Math.floor(settings.texturePoolBytes * partition.texturedMeshlets / Math.max(totalTextured, 1)) :
             settings.texturePoolBytes;
         const state = {
+            materialType: partition.materialType,
             groups: partition.groups.map(g => ({ ...g, components: g.components.slice() })),
             poolBytes,
             texturePoolBytes,

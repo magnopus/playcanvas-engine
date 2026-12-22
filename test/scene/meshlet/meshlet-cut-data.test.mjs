@@ -2,27 +2,50 @@ import { expect } from 'chai';
 
 import { createCutFixture } from './meshlet-cut-fixture.mjs';
 import {
-    MESHLET_BUCKET_OPAQUE, MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_FLAG_SLOPPY, MESHLET_NO_PARENT, MESHLET_REF_SLOT_SHIFT
+    MESHLET_BUCKET_MASKED, MESHLET_BUCKET_OPAQUE, MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_FLAG_SLOPPY, MESHLET_NO_PARENT, MESHLET_REF_SLOT_SHIFT
 } from '../../../src/scene/meshlet/constants.js';
 import { buildMeshletGroups, collectFloorPages, MeshletCutData } from '../../../src/scene/meshlet/meshlet-cut-data.js';
+import { buildCutTable } from '../../../src/scene/meshlet/meshlet-cut-table.js';
 
 describe('meshlet replacement groups', function () {
+    const makeDevice = () => ({
+        buffers: new Set(),
+        _vram: { sb: 0 },
+        createBufferImpl: () => ({
+            allocate() {},
+            destroy() {},
+            write(device, offset, data) {
+                this.words = data.slice();
+            }
+        })
+    });
+
+    it('charges roots to the resolved material bucket without changing the baked meshlets', function () {
+        const { meshlets, instances } = createCutFixture();
+        const flags = meshlets[M.FLAGS];
+        const table = buildCutTable(meshlets);
+        const source = {
+            count: meshlets.length / MESHLET_DATA_U32S,
+            get: () => meshlets,
+            done: () => {},
+            cutTable: () => ({ table, pageBase: 0, bucket: MESHLET_BUCKET_MASKED })
+        };
+        const cut = new MeshletCutData(makeDevice(), source, instances);
+        try {
+            const words = cut.groups.impl.words;
+            expect(words[words[0] + 5]).to.equal(MESHLET_BUCKET_MASKED);
+            expect(meshlets[M.FLAGS]).to.equal(flags);
+        } finally {
+            cut.destroy();
+        }
+    });
+
     it('checks each shared page and parent representative once per replacement', function () {
         const { meshlets, instances } = createCutFixture();
         // Every meshlet shares a page, and the two coarse members share one parent.
         for (let m = 0; m < 10; m++) meshlets[m * MESHLET_DATA_U32S + M.PAGE] = 0;
         meshlets[5 * MESHLET_DATA_U32S + M.PARENT] = 8;
-        const device = {
-            buffers: new Set(),
-            _vram: { sb: 0 },
-            createBufferImpl: () => ({
-                allocate() {},
-                destroy() {},
-                write(device, offset, data) {
-                    this.words = data.slice();
-                }
-            })
-        };
+        const device = makeDevice();
         const cut = new MeshletCutData(device, meshlets, instances);
         try {
             const words = cut.groups.impl.words;
@@ -44,17 +67,7 @@ describe('meshlet replacement groups', function () {
 
     it('stores the coarse cost each parent contributes to a replacement', function () {
         const { meshlets, instances } = createCutFixture();
-        const device = {
-            buffers: new Set(),
-            _vram: { sb: 0 },
-            createBufferImpl: () => ({
-                allocate() {},
-                destroy() {},
-                write(device, offset, data) {
-                    this.words = data.slice();
-                }
-            })
-        };
+        const device = makeDevice();
         const cut = new MeshletCutData(device, meshlets, instances);
         try {
             // Word 0 is the instance's root offset; group 4 starts at word 1 and replaces

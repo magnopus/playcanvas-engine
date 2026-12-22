@@ -205,6 +205,34 @@ class MeshletResource {
     materialCount = 0;
 
     /**
+     * Optional OpenPBR inputs in resource material order. Assign before adding the resource.
+     * An indirect world shares a single shader family across its resources.
+     *
+     * @type {object[]|null}
+     * @ignore
+     */
+    openPbrMaterials = null;
+
+    /**
+     * Optional static world-space sky visibility shared by the OpenPBR director.
+     * The caller owns the volume. control contains cell size in metres and strength.
+     *
+     * @type {{ texture: import('../../platform/graphics/texture.js').Texture, origin: Float32Array, control: Float32Array } | null}
+     * @ignore
+     */
+    skyVisibility = null;
+
+    /**
+     * Shader family used for world partitioning.
+     *
+     * @type {string}
+     * @ignore
+     */
+    get materialType() {
+        return this.openPbrMaterials ? 'openpbr' : 'standard';
+    }
+
+    /**
      * Streamed-texture manifest (MAG_texture_streaming root extension): container-packed
      * texture arrays with per-(layer, mip) byte ranges. Null on texture-less bakes.
      *

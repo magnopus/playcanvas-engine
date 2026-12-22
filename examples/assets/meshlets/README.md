@@ -227,3 +227,9 @@ symlink to the bake folder on another disk. The source is too large to bake in o
 
 The example loads `scene.all.json` by default; `?scene=default` loads `scene.json`, for machines
 with less memory.
+
+## OpenPBR Shader Playground
+
+`graphics/meshlet-openpbr` uses a local bake of the [DPEL Shader Playground](https://github.com/DigitalProductionExampleLibrary/OpenPBRShaderPlayground) and the original USD camera and light rig. OpenPBR Shader Playground Copyright 2024 Adobe. All rights reserved.
+
+Place `playground.glb`, `playground_meshlets/`, `playground_textures/`, `rig.json`, `dome.hdr`, `LICENSE.md` and `CHANGES.txt` in the ignored `openpbr/` directory here. The example uses a dedicated OpenPBR meshlet shader with clustered area lights. It approximates subsurface scattering locally and uses two stages of screen-space transmission for solids and thin surfaces. Camera 8 shows the glass jar around the water and brushes. Output is linear on HDR displays and AgX Punchy on SDR displays. Press 1–8 to select a camera. The iframe accepts `?deviceType=webgpu&camera=2` and optional `&raster=hybrid`.

@@ -34,6 +34,9 @@ class RenderPassMeshletDraw extends RenderPass {
     /** @type {MeshInstance[]} */
     meshInstances = [];
 
+    /** @type {number|null} - Optional forward variant for a split scene draw. */
+    shaderPass = null;
+
     /**
      * The scene textures this pass writes alongside the scene colour, when it renders into a
      * CameraFrame's scene target - the same setting the frame gives its own scene passes (see
@@ -164,7 +167,7 @@ class RenderPassMeshletDraw extends RenderPass {
 
         const step = this.layerRenderSteps[0];
         // Match the regular forward passes, including the camera's material debug views.
-        const shaderPass = camera.shaderPassInfo?.index ?? SHADER_FORWARD;
+        const shaderPass = this.shaderPass ?? camera.shaderPassInfo?.index ?? SHADER_FORWARD;
         const options = this._forwardOptions;
         options.meshInstances = this.meshInstances;
         options.lightList = step.layer?.getLightList(this.renderer.scene.clusteredLightingEnabled);

@@ -56,6 +56,7 @@ const LIGHTMAP_NON_DIRECTIONAL_SCALE = 0.6;
 
 /**
  * @param {object} options - What the world's resources carry.
+ * @param {string} [options.surfaceStruct] - Optional custom MeshletSurface definition for the lit binding.
  * @param {number} [options.materialRows] - World material table size, including unassigned rows.
  * @param {boolean} options.textures - True when streamed textures (tail arrays) exist.
  * @param {number} options.uvChannels - UV channels to thread through (0 to MESHLET_MAX_UV_CHANNELS).
@@ -73,7 +74,7 @@ const LIGHTMAP_NON_DIRECTIONAL_SCALE = 0.6;
  * @returns {object} The chunk override map for StandardMaterial.getShaderChunks('wgsl').add().
  * @ignore
  */
-function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels = 0, tangents = false, colors = false, lightmaps = false, forwardBackend = litForwardBackend, familySizes = [], familyLevels = [], visResolve = false } = {}) {
+function buildMeshletLitChunks({ surfaceStruct = '', materialRows = 0, textures = false, uvChannels = 0, tangents = false, colors = false, lightmaps = false, forwardBackend = litForwardBackend, familySizes = [], familyLevels = [], visResolve = false } = {}) {
 
     // Share the flat material word with the non-negative receiver error. Reserve the low bits
     // for the row, keeping the full f32 exponent and at least seven mantissa bits. Larger
@@ -315,7 +316,20 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
     const texDispatch = textures ? famNames.map((name, family) => /* wgsl */ `
             if (family == ${family}u) {
                 let srcSize = ${(familySizes[family] ?? 4).toFixed(1)} / exp2(sizeBias);
+                #ifdef MESHLET_ANISOTROPY
+                // Sample in source UVs. Each tap must independently wrap and clamp
+                // within its own packed tile and blend across the fine/tail split.
+                let footprint = meshletFootprint(ddx, ddy, srcSize, minLod);
+                let start = uv - 0.5 * f32(footprint.count - 1u) * footprint.stepUv;
+                var color = vec4f(0.0);
+                for (var i = 0u; i < footprint.count; i++) {
+                    let tap = start + f32(i) * footprint.stepUv;
+                    color += meshletSample${name}(tap, footprint.lod, minLod, sizeBias, tailStart, slotLayer, tailLayer, tile);
+                }
+                return color / f32(footprint.count);
+                #else
                 return meshletSample${name}(uv, meshletTexLod(ddx, ddy, srcSize), minLod, sizeBias, tailStart, slotLayer, tailLayer, tile);
+                #endif
             }`).join('') : '';
 
     const litEngineDeclarationPS = /* wgsl */ `
@@ -325,7 +339,8 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
         ${errorVarying}
         varying @interpolate(flat) vMeshletMatRow: u32;
         varying @interpolate(flat) vMeshletPickId: u32;
-        ${meshletMaterialTableWGSL}
+        ${surfaceStruct ? `var<storage, read> materialTable : array<MeshletSurface>;
+        fn meshletSurfaceRow() -> u32 { return ${row}; }` : meshletMaterialTableWGSL}
 
         #ifdef MESHLET_VIRTUAL_SHADOW
         fn meshletReceiverError() -> f32 {
@@ -336,7 +351,7 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
         // KHR_materials_unlit, per material record. The row is a flat varying, so the branches
         // on this are uniform across each triangle.
         fn meshletUnlit() -> bool {
-            return (materialTable[${row}].flags & ${MATERIAL_FLAG_UNLIT}u) != 0u;
+            return ${surfaceStruct ? 'false' : `(materialTable[${row}].flags & ${MATERIAL_FLAG_UNLIT}u) != 0u`};
         }
 
         // One indirect draw covers every instance in the world, so the picker's per-mesh-instance
@@ -370,11 +385,45 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
 
         ${texFunctions}
 
+        #ifdef MESHLET_ANISOTROPY
+        struct MeshletFootprint {
+            stepUv: vec2f,
+            lod: f32,
+            count: u32,
+        }
+
+        fn meshletFootprint(ddx: vec2f, ddy: vec2f, size: f32, minLod: f32) -> MeshletFootprint {
+            // Principal axes of the UV footprint in source texels. Using the
+            // longer derivative alone loses detail on diagonally slanted surfaces.
+            let u = vec2f(ddx.x, ddy.x) * size;
+            let v = vec2f(ddx.y, ddy.y) * size;
+            let diff = dot(u, u) - dot(v, v);
+            let crossTerm = 2.0 * dot(u, v);
+            let delta = length(vec2f(diff, crossTerm));
+            let major2 = 0.5 * (dot(u, u) + dot(v, v) + delta);
+            let major = sqrt(major2);
+            // Limit the footprint to 8:1. A coarser resident mip can cover more
+            // of the long axis per tap, so reduce the tap count under pressure.
+            let width = sqrt(max(major2 / 64.0, major2 - delta));
+            let residentWidth = max(width, exp2(minLod));
+            if (major <= residentWidth * 1.125) {
+                return MeshletFootprint(vec2f(0.0), log2(max(major, 1e-6)), 1u);
+            }
+            // Pick the better-conditioned eigenvector. The isotropic case
+            // (both candidates zero) took the single-sample path above.
+            let axis = normalize(select(vec2f(crossTerm, delta - diff), vec2f(delta + diff, crossTerm), diff >= 0.0));
+            let count = min(8u, u32(ceil(major / residentWidth)));
+            let spacing = (major - residentWidth) / f32(count - 1u);
+            return MeshletFootprint(axis * (spacing / size), log2(width), count);
+        }
+        #else
         fn meshletTexLod(ddx: vec2f, ddy: vec2f, size: f32) -> f32 {
             let dx = ddx * size;
             let dy = ddy * size;
             return 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-12));
         }
+
+        #endif
 
         // samples a texture whose residency entry the caller already has
         fn meshletSampleResident(resident: MeshletTexResidency, uv: vec2f, ddx: vec2f, ddy: vec2f, fallback: vec4f) -> vec4f {
@@ -867,12 +916,7 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
         litEngineMainStartVS,
         litEngineMainEndVS,
         litEngineDeclarationPS,
-        diffusePS,
-        opacityPS,
-        metalnessPS,
-        glossPS,
-        emissivePS,
-        alphaTestPS,
+        ...(!surfaceStruct && { diffusePS, opacityPS, metalnessPS, glossPS, emissivePS, alphaTestPS }),
         normalMapPS
     };
     if (litEngineMainStartPS) {
@@ -920,6 +964,11 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
             }
         #endif
         #ifdef AREA_LIGHTS`);
+    }
+    if (surfaceStruct) {
+        // The processor merges storage declarations across stages.
+        chunks.litEngineDeclarationVS = surfaceStruct + chunks.litEngineDeclarationVS;
+        chunks.litEngineDeclarationPS = surfaceStruct + chunks.litEngineDeclarationPS;
     }
     chunks.litForwardBackendPS = backend;
     return chunks;

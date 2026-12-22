@@ -140,7 +140,7 @@ class FramePassCameraFrame extends FramePass {
      * camera: the phase-1 draw (which owns the clear), and the HZB + phase-2 group that has to
      * land between the opaque and transparent scene layers. Owned by the director, not here.
      *
-     * @type {{ before: FramePass[], middle: FramePass[] }|null}
+     * @type {{ before: FramePass[], middle: FramePass[], afterGrab?: FramePass[] }|null}
      */
     meshletPasses = null;
 
@@ -311,10 +311,10 @@ class FramePassCameraFrame extends FramePass {
 
         // the meshlet passes are borrowed: the meshlet director owns them and splices the same
         // instances into the next chain, so destroying them here would break the rebuilt frame
-        const borrowedPasses = new Set([...(this.meshletPasses?.before ?? []), ...(this.meshletPasses?.middle ?? [])]);
+        const borrowedPasses = new Set([...(this.meshletPasses?.before ?? []), ...(this.meshletPasses?.middle ?? []), ...(this.meshletPasses?.afterGrab ?? [])]);
 
         // destroy all other passes we created
-        this.beforePasses.forEach((pass) => {
+        new Set(this.beforePasses).forEach((pass) => {
             if (!effectPasses.has(pass) && !borrowedPasses.has(pass)) {
                 pass.destroy();
             }
@@ -782,7 +782,10 @@ class FramePassCameraFrame extends FramePass {
             this.scenePass,
             ...(this.meshletPasses?.middle ?? []),
             this.scenePassAfterMeshlets,
+            // Reuse the mipmapped grab between solid and thin surfaces (e.g. liquid
+            // inside glass). A single layer pays only for the normal scene grab.
             this.colorGrabPass,
+            ...(this.meshletPasses?.afterGrab ?? []).flatMap((pass, i) => (i ? [this.colorGrabPass, pass] : [pass])),
             ...stagePasses.postOpaque,
             this.scenePassTransparent,
             ...stagePasses.postScene,
@@ -917,14 +920,14 @@ class FramePassCameraFrame extends FramePass {
 
         // the meshlet middle passes split this pass in two at its first transparent layer
         this.meshletPasses = app.renderer.meshletDirector?.buildCameraFramePasses(
-            this.cameraComponent, this.rt, ret.clearRenderTarget) ?? null;
+            this.cameraComponent, this.rt, ret.clearRenderTarget, options.sceneColorMap) ?? null;
         if (this.meshletPasses) {
             ret.clearRenderTarget = false;      // the meshlet phase-1 pass cleared
 
             // the meshlet draws render into the scene target alongside the scene passes, so they
             // take the same settings; they are the meshlet passes declaring scene textures (checked
             // by property so the meshlet pass classes are not pulled into every CameraFrame build)
-            for (const pass of [...this.meshletPasses.before, ...this.meshletPasses.middle]) {
+            for (const pass of [...this.meshletPasses.before, ...this.meshletPasses.middle, ...(this.meshletPasses.afterGrab ?? [])]) {
                 if ('sceneTextures' in pass) {
                     this.setupScenePassSettings(pass);
                 }

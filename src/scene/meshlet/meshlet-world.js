@@ -19,7 +19,7 @@ import {
 import { StorageBuffer } from '../../platform/graphics/storage-buffer.js';
 import { ShaderChunks } from '../shader-lib/shader-chunks.js';
 import { OBJECT_BUCKET_SHIFT, OBJECT_FLAG_LIGHTMAPPED, OBJECT_FLAG_NO_SHADOW,
-    MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT, MESHLET_DATA, MESHLET_DATA_U32S, MESHLET_GPU_U32S,
+    MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT, MESHLET_BUCKET_MASKED, MESHLET_DATA, MESHLET_DATA_U32S, MESHLET_GPU_U32S,
     MESHLET_MAX_UV_CHANNELS, MESHLET_PAGE_SLOT_SHIFT, MESHLET_REF_PAGE_MESHLETS,
     MESHLET_REF_SLOT_SHIFT,
     OBJECT_DATA, OBJECT_DATA_U32S, OBJECT_FLAG_HAS_TANGENTS, OBJECT_FLAG_HAS_COLORS,
@@ -27,6 +27,8 @@ import { OBJECT_BUCKET_SHIFT, OBJECT_FLAG_LIGHTMAPPED, OBJECT_FLAG_NO_SHADOW,
     OBJECT_FLAG_HIDDEN, OBJECT_FLAG_HOVERED, OBJECT_FLAG_OUTLINED,
     PAGE_FLAG_RECORDS, PAGE_HEADER_BYTES, PAGE_NOT_RESIDENT, PAGE_TABLE, PAGE_TABLE_FIELDS,
     TEXEL_RATE_PER_MIP, MESHLET_COLOR_MODE } from './constants.js';
+import { OpenPBRMaterial } from './meshlet-openpbr-material.js';
+import { OpenPBRTable, openPbrStruct } from './openpbr-table.js';
 import { createMeshletLitMaterial, createMeshletLitResolveMaterial } from './meshlet-lit-material.js';
 import { createMeshletMaterial, createMeshletVisResolveMaterial } from './meshlet-material.js';
 import { buildMeshletLitChunks } from './shaders/meshlet-lit-chunks-wgsl.js';
@@ -348,6 +350,15 @@ class MeshletWorld {
     /** @type {StorageBuffer|null} */
     materialTableBuffer = null;
 
+    /** @type {StorageBuffer|null} - bound instead of the preview table for OpenPBR lit passes. */
+    openPbrBuffer = null;
+
+    /** @type {boolean} - The hardware alpha-test bucket also carries transmissive primitives. */
+    hasSolidTransmission = false;
+
+    /** @type {boolean} - Thin surfaces sample the scene with solid transmission included. */
+    hasThinTransmission = false;
+
     /** @type {StorageBuffer|null} */
     lightmapBuffer = null;
 
@@ -531,6 +542,8 @@ class MeshletWorld {
         this.cells?.destroy();
         this.objectDataBuffer?.destroy();
         this.materialTableBuffer?.destroy();
+        this.openPbrBuffer?.destroy();
+        this.openPbrBuffer = null;
         this.lightmapBuffer?.destroy();
         // bucket materials are shared across the views' mesh instances - destroy each set once
         this._litMaterials?.forEach(m => m.destroy());
@@ -864,6 +877,22 @@ class MeshletWorld {
         const pending = this._pending;
         Debug.assert(pending.length, 'MeshletWorld: no resources added');
 
+        this.hasSolidTransmission = false;
+        this.hasThinTransmission = false;
+        const openPbr = !!pending[0].resource.openPbrMaterials;
+        const skyVisibility = pending[0].resource.skyVisibility;
+        for (const { resource } of pending) {
+            if (openPbr && resource.skyVisibility !== skyVisibility) {
+                throw new Error('MeshletWorld: OpenPBR resources must share one sky visibility volume.');
+            }
+            if (!!resource.openPbrMaterials !== openPbr) {
+                throw new Error('MeshletWorld: distinct material types require separate directors.');
+            }
+            if (openPbr && resource.openPbrMaterials.length !== resource.materialCount) {
+                throw new Error('MeshletWorld: expected one OpenPBR input per material.');
+            }
+        }
+
         // all resources must share one page size (pool slot size); attribute layouts may differ
         this.pageSizeBytes = pending[0].resource.manifest.pageSizeBytes;
         Debug.assert(pending.every(({ resource }) => resource.manifest.pageSizeBytes === this.pageSizeBytes),
@@ -897,6 +926,8 @@ class MeshletWorld {
         const primitiveRows = new Uint32Array(totals.totalPrimitiveRows * OBJECT_DATA_U32S);
         const build = {
             materials: new MeshletMaterialTable(totals.totalMaterialRows),
+            skyVisibility,
+            openPbr: openPbr ? new OpenPBRTable(totals.totalMaterialRows) : null,
             // The baked records are not assembled on the CPU: a world of millions of meshlets would
             // hold a GB-scale copy of records its resources already carry. Each primitive's records
             // are copied, rebased and stamped only as the cut tables consume them (see
@@ -1221,12 +1252,23 @@ class MeshletWorld {
             // A primitive has exactly one material, so its draw bucket is a per-primitive
             // property. Without a baked material record there is nothing better than the
             // meshlet flags themselves.
-            const bucket = baked ? materials.bucket(materialBase + materialRow) : bucketOfMeshletFlags(prim._firstFlags);
+            // Transmission needs a hardware draw after the opaque colour grab. Share
+            // the masked index stream so the hybrid path never exports glass depth.
+            const surface = resource.openPbrMaterials?.[materialRow];
+            let bucket = baked ? materials.bucket(materialBase + materialRow) : bucketOfMeshletFlags(prim._firstFlags);
+            if (surface?.transmission_weight > 0) {
+                bucket = MESHLET_BUCKET_MASKED;
+                if (surface.geometry_thin_walled) {
+                    this.hasThinTransmission = true;
+                } else {
+                    this.hasSolidTransmission = true;
+                }
+            }
 
             // the bucket rides in the instance flags (OBJECT_BUCKET_SHIFT); the worst-case index
             // count per bucket is totalled once per primitive here, so the per-instance loop
             // below just adds these up
-            build.primRecords.set(primFirst, { prim, pageBase: build.pageBase });
+            build.primRecords.set(primFirst, { prim, pageBase: build.pageBase, bucket });
             const primCorners = [0, 0, 0];
             primCorners[bucket] = prim._indexCount;
             primBucketCorners.push(primCorners);
@@ -1267,6 +1309,11 @@ class MeshletWorld {
 
         build.primitiveRow += resource.primitives.length;
         build.pageBase += manifest.pageCount;
+        if (build.openPbr) {
+            for (let i = 0; i < resourceRows; i++) {
+                build.openPbr.write(materialBase + i, resource.openPbrMaterials?.[i] ?? {}, materials.data);
+            }
+        }
         build.materialBase += resourceRows;
     }
 
@@ -1442,7 +1489,7 @@ class MeshletWorld {
             // one built when the resource was prepared or loaded from the byte cache, when it
             // matches them, else one built now, which the system saves for the next load.
             cutTable: (first) => {
-                const { prim, pageBase } = primRecords.get(first);
+                const { prim, pageBase, bucket } = primRecords.get(first);
                 let table = prim._cutTable;
                 if (table && (table.count !== prim.meshletCount || table.fingerprint !== fingerprintRecords(prim.meshletData))) {
                     table = null;
@@ -1450,7 +1497,7 @@ class MeshletWorld {
                 if (!table) {
                     table = prim._builtCutTable = buildCutTable(prim.meshletData);
                 }
-                return { table, pageBase };
+                return { table, pageBase, bucket };
             },
             done: (first, source) => {
                 if (pageRecords) return;
@@ -1495,6 +1542,11 @@ class MeshletWorld {
         if (primitiveRows.length) this.objectDataBuffer.write(totalInstances * OBJECT_DATA_U32S * 4, primitiveRows);
         this.materialTableBuffer = new StorageBuffer(device, materials.data.byteLength, BUFFERUSAGE_COPY_DST);
         this.materialTableBuffer.write(0, materials.data);
+        if (build.openPbr) {
+            const data = build.openPbr.data;
+            this.openPbrBuffer = new StorageBuffer(device, data.byteLength, BUFFERUSAGE_COPY_DST);
+            this.openPbrBuffer.write(0, data);
+        }
         if (lightmapData) {
             this.lightmapBuffer = new StorageBuffer(device, lightmapData.byteLength, BUFFERUSAGE_COPY_DST);
             this.lightmapBuffer.write(0, lightmapData, 0, lightmapData.length);
@@ -1526,6 +1578,7 @@ class MeshletWorld {
         // the resources carry them
         const options = {
             materialRows: totals.totalMaterialRows,
+            surfaceStruct: build.openPbr ? openPbrStruct : '',
             textures: !!textures,
             uvChannels: Math.min(totals.uvChannels, MESHLET_MAX_UV_CHANNELS),
             tangents: totals.anyTangents,
@@ -1544,20 +1597,34 @@ class MeshletWorld {
             }
             material.update();
             this._bindWorldParams(material);
+            if (material instanceof OpenPBRMaterial) {
+                if (build.skyVisibility) {
+                    const { texture, origin, control } = build.skyVisibility;
+                    material.setDefine('OPENPBR_SKY', true);
+                    material.setParameter('opSkyVolume', texture);
+                    material.setParameter('opSkyOrigin', origin);
+                    material.setParameter('opSkyControl', control);
+                }
+                if (options.textures) material.setDefine('OPENPBR_TEXTURES', true);
+                if (options.colors) material.setDefine('OPENPBR_COLORS', true);
+            }
             this._bindTextureParams(material);
             return material;
         };
         this._litMaterials = [];
         for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
-            this._litMaterials.push(setup(createMeshletLitMaterial(b, chunks)));
+            const material = build.openPbr ? new OpenPBRMaterial(chunks, b) : createMeshletLitMaterial(b, chunks);
+            this._litMaterials.push(setup(material));
         }
         // the hybrid raster mode's resolves: compiled only when drawn, so cheap to have; created
         // here so every place that keeps the lit materials current keeps these too
         const resolveChunks = buildMeshletLitChunks({ ...options, visResolve: true });
+        const resolve = kind => setup(build.openPbr ?
+            new OpenPBRMaterial(resolveChunks, -1, kind) : createMeshletLitResolveMaterial(resolveChunks, kind));
         this._litResolveMaterials = {
-            stencil: setup(createMeshletLitResolveMaterial(resolveChunks, 'stencil')),
-            depth: setup(createMeshletLitResolveMaterial(resolveChunks, 'depth')),
-            pick: setup(createMeshletLitResolveMaterial(resolveChunks, 'pick'))
+            stencil: resolve('stencil'),
+            depth: resolve('depth'),
+            pick: resolve('pick')
         };
         this._debugMaterials = null;
 
@@ -1689,7 +1756,7 @@ class MeshletWorld {
         material.setParameter('recordBaseWords', this.recordBaseWords);
         material.setParameter('objectData', this.objectDataBuffer);
         material.setParameter('pagePool', this.pagePool);
-        material.setParameter('materialTable', this.materialTableBuffer);
+        material.setParameter('materialTable', material instanceof OpenPBRMaterial ? this.openPbrBuffer : this.materialTableBuffer);
         if (this.lightmapBuffer) material.setParameter('meshletLightmaps', this.lightmapBuffer);
         material.setParameter('pageSizeWords', this.pageSizeBytes / 4);
     }
@@ -1831,7 +1898,7 @@ class MeshletWorld {
         if (this._specularOcclusion === mode) return;
         this._specularOcclusion = mode;
         this._allLitMaterials().forEach((m) => {
-            /** @type {StandardMaterial} */ (m).occludeSpecular = mode;
+            /** @type {StandardMaterial|OpenPBRMaterial} */ (m).occludeSpecular = mode;
             m.update();
         });
     }

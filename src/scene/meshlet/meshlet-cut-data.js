@@ -21,8 +21,8 @@ import {
  * primitive starting at meshlet `first`; the cut writes its derived words into them.
  * @property {(first: number, records: Uint32Array) => void} done - Called once per primitive with
  * the records as the cut left them, ready to upload.
- * @property {(first: number, source: Uint32Array) => ({ table: CutTable, pageBase: number }|null)} [cutTable] -
- * The primitive's cut tables in primitive-local terms, and the page base to add to their pages,
+ * @property {(first: number, source: Uint32Array) => ({ table: CutTable, pageBase: number, bucket?: number }|null)} [cutTable] -
+ * The primitive's local cut tables, page base and optional runtime draw bucket,
  * when the source keeps them (built or loaded earlier); null or absent builds them from the
  * records `get` returned.
  * @ignore
@@ -95,7 +95,10 @@ class MeshletCutData {
                     const page = table.floor[f] + pageBase;
                     if (!(floorPages.get(page) >= table.floor[f + 1])) floorPages.set(page, table.floor[f + 1]);
                 }
-                rootOffset = relocateCutTable(table, words, first, pageBase, bucketOfMeshletFlags(source[M.FLAGS]));
+                // Admission must charge the same bucket as refinement and drawing. A material
+                // can move a primitive after baking, for example to draw transmission later.
+                const bucket = kept?.bucket ?? bucketOfMeshletFlags(source[M.FLAGS]);
+                rootOffset = relocateCutTable(table, words, first, pageBase, bucket);
                 records.done(first, source);
                 primitives.set(first, rootOffset);
             }

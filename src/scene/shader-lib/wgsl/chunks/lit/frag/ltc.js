@@ -3,6 +3,14 @@ export default /* wgsl */`
 // by Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt
 // code: https://github.com/selfshadow/ltc_code/
 
+// LTC already integrates the cosine-weighted solid angle divided by pi.
+// Keep the legacy punctual-light gain for materials authored against it.
+#ifdef LIT_AREA_LIGHT_RADIANCE
+    const areaDiffuseScale: f32 = 1.0;
+#else
+    const areaDiffuseScale: f32 = 16.0;
+#endif
+
 fn LTC_Uv(N: vec3f, V: vec3f, roughness: f32) -> vec2f {
     const LUT_SIZE: f32 = 64.0;
     const LUT_SCALE: f32 = (LUT_SIZE - 1.0) / LUT_SIZE;
@@ -107,7 +115,13 @@ var<private> dLTCUV: vec2f;
 #endif
 
 fn getLTCLightUV(gloss: f32, worldNormal: vec3f, viewDir: vec3f) -> vec2f {
-    let roughness: f32 = max((1.0 - gloss) * (1.0 - gloss), 0.001);
+    // The table is indexed by sqrt(GGX alpha). OpenPBR already supplies
+    // this as 1 - gloss for both the base and coat lobes.
+    #ifdef LIT_LTC_PERCEPTUAL_ROUGHNESS
+        let roughness: f32 = saturate(1.0 - gloss);
+    #else
+        let roughness: f32 = max((1.0 - gloss) * (1.0 - gloss), 0.001);
+    #endif
     return LTC_Uv( worldNormal, viewDir, roughness );
 }
 

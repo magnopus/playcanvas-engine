@@ -104,11 +104,11 @@ fn evaluateLight{i}(
         #elif LIGHT{i}TYPE == DIRECTIONAL
             var attenTransmission: f32 = dAtten * getLightDiffuse(-litArgs_worldNormal, dViewDirW, dLightDirNormW);
         #elif LIGHT{i}SHAPE == RECT
-            var attenTransmission: f32 = dAtten * getRectLightDiffuse(-litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * 16.0;
+            var attenTransmission: f32 = dAtten * getRectLightDiffuse(-litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * areaDiffuseScale;
         #elif LIGHT{i}SHAPE == DISK
-            var attenTransmission: f32 = dAtten * getDiskLightDiffuse(-litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * 16.0;
+            var attenTransmission: f32 = dAtten * getDiskLightDiffuse(-litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * areaDiffuseScale;
         #elif LIGHT{i}SHAPE == SPHERE
-            var attenTransmission: f32 = dAtten * getSphereLightDiffuse(-litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * 16.0;
+            var attenTransmission: f32 = dAtten * getSphereLightDiffuse(-litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * areaDiffuseScale;
         #endif
     #endif
 
@@ -121,13 +121,12 @@ fn evaluateLight{i}(
             // NB: A better approximation perhaps using wrap lighting could be implemented here
             var attenDiffuse: f32 = getLightDiffuse(litArgs_worldNormal, dViewDirW, dLightDirNormW);
         #else
-            // 16.0 is a constant that is in getFalloffInvSquared()
             #if LIGHT{i}SHAPE == RECT
-                var attenDiffuse: f32 = getRectLightDiffuse(litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * 16.0;
+                var attenDiffuse: f32 = getRectLightDiffuse(litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * areaDiffuseScale;
             #elif LIGHT{i}SHAPE == DISK
-                var attenDiffuse: f32 = getDiskLightDiffuse(litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * 16.0;
+                var attenDiffuse: f32 = getDiskLightDiffuse(litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * areaDiffuseScale;
             #elif LIGHT{i}SHAPE == SPHERE
-                var attenDiffuse: f32 = getSphereLightDiffuse(litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * 16.0;
+                var attenDiffuse: f32 = getSphereLightDiffuse(litArgs_worldNormal, dViewDirW, lightDirW, dLightDirNormW) * areaDiffuseScale;
             #endif
         #endif
     #else
