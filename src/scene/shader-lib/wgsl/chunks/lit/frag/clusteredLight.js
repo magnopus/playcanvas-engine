@@ -356,9 +356,9 @@ fn evaluateLight(
                     #endif
                 }
 
-                if (lobe == 0) { diffuseAttenuation = lobeValue * 16.0; }
+                if (lobe == 0) { diffuseAttenuation = lobeValue * areaDiffuseScale; }
                 #ifdef LIT_DIFFUSE_TRANSMISSION
-                    if (lobe == 1) { transmissionAttenuation = lobeValue * 16.0; }
+                    if (lobe == 1) { transmissionAttenuation = lobeValue * areaDiffuseScale; }
                 #endif
                 if (lobe == 2) { areaLightSpecular = lobeValue; }
                 if (lobe == 3) { areaLightSpecularCC = lobeValue; }

@@ -1,8 +1,12 @@
 import { Debug } from '../../core/debug.js';
+import { Color } from '../../core/math/color.js';
 import { Mat4 } from '../../core/math/mat4.js';
-import { BUFFERUSAGE_COPY_DST } from '../../platform/graphics/constants.js';
+import { BUFFERUSAGE_COPY_DST, FILTER_NEAREST, PIXELFORMAT_RG32F } from '../../platform/graphics/constants.js';
+import { RenderTarget } from '../../platform/graphics/render-target.js';
+import { Texture } from '../../platform/graphics/texture.js';
 import { StorageBuffer } from '../../platform/graphics/storage-buffer.js';
-import { MESHLET_BUCKET_COUNT, MESHLET_COLOR_MODE, MESHLET_SW_MAX_RECORDS } from './constants.js';
+import { ShaderPass } from '../shader-pass.js';
+import { MESHLET_BUCKET_COUNT, MESHLET_BUCKET_MASKED, MESHLET_COLOR_MODE, MESHLET_SW_MAX_RECORDS } from './constants.js';
 import { FramePassMeshletCompute } from './frame-pass-meshlet-compute.js';
 import { MeshletCullShaders } from './meshlet-cull-shaders.js';
 import { MeshletDirector, MESHLET_DIRECTOR_SETTINGS } from './meshlet-director.js';
@@ -14,7 +18,6 @@ import { MAX_CONCURRENT_FETCHES, MeshletFetchScheduler } from './streaming/meshl
  * @import { ByteCache } from '../../platform/net/byte-cache.js'
  * @import { Compute } from '../../platform/graphics/compute.js'
  * @import { CameraComponent } from '../../framework/components/camera/component.js'
- * @import { Color } from '../../core/math/color.js'
  * @import { ForwardRenderer } from '../renderer/forward-renderer.js'
  * @import { FrameGraph } from '../frame-graph.js'
  * @import { FramePass } from '../../platform/graphics/frame-pass.js'
@@ -25,7 +28,6 @@ import { MAX_CONCURRENT_FETCHES, MeshletFetchScheduler } from './streaming/meshl
  * @import { MeshletTranscodeFn } from './textures/meshlet-ktx2.js'
  * @import { MeshletShadowDemand } from './meshlet-shadow-demand.js'
  * @import { MeshletView } from './meshlet-view.js'
- * @import { RenderTarget } from '../../platform/graphics/render-target.js'
  */
 
 /**
@@ -43,6 +45,15 @@ class MeshletGroupCamera {
 
     /** @type {RenderPassMeshletDraw} */
     drawPass2;
+
+    /** @type {RenderPassMeshletDraw} */
+    solidPass;
+
+    /** @type {RenderPassMeshletDraw} */
+    transmissionPass;
+
+    /** @type {RenderTarget|null} - Shared by the two sequential transmission layers. */
+    exitTarget = null;
 
     /** @type {FramePassMeshletCompute} */
     hzbMipsPass;
@@ -169,6 +180,8 @@ class MeshletGroupCamera {
         this.hzb = new MeshletHzb(device);
         this.drawPass1 = new RenderPassMeshletDraw(device, renderer, 'MeshletDrawPhase1');
         this.drawPass2 = new RenderPassMeshletDraw(device, renderer, 'MeshletDrawPhase2');
+        this.solidPass = new RenderPassMeshletDraw(device, renderer, 'MeshletSolidTransmission');
+        this.transmissionPass = new RenderPassMeshletDraw(device, renderer, 'MeshletTransmission');
         this.exportPass1 = new RenderPassMeshletDraw(device, renderer, 'MeshletVisExport1');
         this.exportPass2 = new RenderPassMeshletDraw(device, renderer, 'MeshletVisExport2');
         // the frame graph merges a pass with the next one rendering to the same target, which
@@ -189,6 +202,13 @@ class MeshletGroupCamera {
         this.hzb.destroy();
         this.drawPass1.destroy();
         this.drawPass2.destroy();
+        for (const pass of [this.solidPass, this.transmissionPass]) {
+            pass.beforePasses[0]?.destroy();
+        }
+        this.exitTarget?.destroyTextureBuffers();
+        this.exitTarget?.destroy();
+        this.solidPass.destroy();
+        this.transmissionPass.destroy();
         this.exportPass1.destroy();
         this.exportPass2.destroy();
         this.hzbMipsPass.destroy();
@@ -200,6 +220,49 @@ class MeshletGroupCamera {
     }
 
     /**
+     * Capture the nearest solid exit or the farthest thin back face and its instance ID.
+     * The exit draw uses the same hardware ranges and jitter as its shading draw.
+     *
+     * @param {RenderPassMeshletDraw} pass - Forward transmission draw.
+     * @param {boolean} thin - Whether the layer contains thin walls.
+     */
+    setupExit(pass, thin) {
+        if (!this.exitTarget) {
+            const colorBuffer = new Texture(this.device, {
+                name: 'MeshletExitDistance',
+                width: 1,
+                height: 1,
+                format: PIXELFORMAT_RG32F,
+                mipmaps: false,
+                minFilter: FILTER_NEAREST,
+                magFilter: FILTER_NEAREST
+            });
+            this.exitTarget = new RenderTarget({ colorBuffer, depth: true });
+        }
+        let exit = /** @type {RenderPassMeshletDraw} */ (pass.beforePasses[0]);
+        if (!exit) {
+            exit = new RenderPassMeshletDraw(this.device, pass.renderer, 'MeshletExit');
+            // gather() repopulates this array in place, including after streaming rebuilds.
+            exit.meshInstances = pass.meshInstances;
+            exit.layerRenderSteps[0].meshInstances = pass.meshInstances;
+            exit.sceneTextures = [];
+            const info = ShaderPass.get(this.device).allocate(thin ? 'meshlet_thin_exit' : 'meshlet_solid_exit', { isForward: true });
+            info.defines.set('MESHLET_EXIT', '');
+            if (thin) info.defines.set('MESHLET_THIN', '');
+            exit.shaderPass = info.index;
+            pass.beforePasses.push(exit);
+        }
+        exit.setup(pass.cameraComponent, this.exitTarget);
+        exit.resizeSource = pass.renderTarget;
+        exit.scaleX = 0.5;
+        exit.scaleY = 0.5;
+        exit.setClearColor(Color.BLACK);
+        exit.setClearDepth(1);
+        exit.depthStencilOps.storeDepth = false;
+        for (const mi of pass.meshInstances) mi.setParameter('meshletExitMap', this.exitTarget.colorBuffer);
+    }
+
+    /**
      * The layout of the passes this frame needs: a CameraFrame caches its pass chain, so a
      * change rebuilds it.
      *
@@ -207,7 +270,7 @@ class MeshletGroupCamera {
      */
     get passKey() {
         // the occlusion passes rebuild it through the director (see _setupOcclusion)
-        return `${this.swActive}_${this.swSplit}`;
+        return `${this.swActive}_${this.swSplit}_${this.solidPass.meshInstances.length > 0}_${this.transmissionPass.meshInstances.length > 0}`;
     }
 
     /**
@@ -336,6 +399,10 @@ class MeshletGroupCamera {
 
         const mis1 = this.drawPass1.meshInstances;
         const mis2 = this.drawPass2.meshInstances;
+        const solid = this.solidPass.meshInstances;
+        solid.length = 0;
+        const transmission = this.transmissionPass.meshInstances;
+        transmission.length = 0;
         const exp1 = this.swSplit ? this.exportPass1.meshInstances : mis1;
         const exp2 = this.swSplit ? this.exportPass2.meshInstances : mis2;
         mis1.length = 0;
@@ -358,6 +425,19 @@ class MeshletGroupCamera {
         }
         for (const view of views) {
             const mis = view.meshInstances;
+            // Replay the masked hardware ranges with complementary surface filters.
+            // Opaque depth and the HZB must never include a transmissive foreground.
+            const world = view.world;
+            if ((world.hasSolidTransmission || world.hasThinTransmission) && world.colorMode === MESHLET_COLOR_MODE.LIT) {
+                for (let i = MESHLET_BUCKET_MASKED; i < mis.length; i += MESHLET_BUCKET_COUNT) {
+                    if (i >= MESHLET_BUCKET_COUNT && !view.useOcclusion) break;
+                    const mi = mis[i];
+                    if (useOcclusion) mi.setParameter('meshletTransmissionDepth', this.hzb.texture);
+                    if (this.exitTarget) mi.setParameter('meshletExitMap', this.exitTarget.colorBuffer);
+                    if (world.hasSolidTransmission) solid.push(mi);
+                    if (world.hasThinTransmission) transmission.push(mi);
+                }
+            }
             for (let i = 0; i < MESHLET_BUCKET_COUNT; i++) mis1.push(mis[i]);
             if (view.useOcclusion) {
                 for (let i = MESHLET_BUCKET_COUNT; i < MESHLET_BUCKET_COUNT * 2; i++) mis2.push(mis[i]);
@@ -430,6 +510,9 @@ class MeshletDirectorGroup {
     /** @type {number} @private */
     _maxConcurrentFetches = MAX_CONCURRENT_FETCHES;
 
+    /** @private */
+    _shadowViewBudget = null;
+
     /**
      * Settings applied to every director, including ones created later. Mirrors the director
      * properties of the same names.
@@ -483,6 +566,10 @@ class MeshletDirectorGroup {
         while (this.directors.length < count) {
             const director = new MeshletDirector(this);
             this._applySettings(director);
+            if (this._shadowViewBudget !== null) {
+                director.shadowBudgetCascades = this._shadowViewBudget;
+                director.shadowRenderer.maxShadowViews = this._shadowViewBudget;
+            }
             if (this._outline.layer) {
                 director.setOutlineLayer(this._outline.layer, this._outline.color, this._outline.hoverColor);
             }
@@ -579,6 +666,20 @@ class MeshletDirectorGroup {
 
     get cameraComponent() {
         return this._settings.cameras[0] ?? null;
+    }
+
+    /**
+     * Reserve the same shadow views in every world, including worlds created on rebuild.
+     * Configure before finalizing the scene.
+     *
+     * @param {number} count - Shadow views per world, including individual cube faces.
+     */
+    setShadowViewBudget(count) {
+        this._shadowViewBudget = count;
+        for (const director of this.directors) {
+            director.shadowBudgetCascades = count;
+            director.shadowRenderer.maxShadowViews = count;
+        }
     }
 
     /** @type {boolean} */
@@ -1005,10 +1106,11 @@ class MeshletDirectorGroup {
      * @param {CameraComponent} cameraComponent - The camera being set up.
      * @param {RenderTarget} renderTarget - The CameraFrame's scene render target.
      * @param {boolean} clears - True when this camera's first pass should clear.
-     * @returns {{ before: FramePass[], middle: FramePass[] }|null} Passes to splice, or null
+     * @param {boolean} [sceneColorMap] - A linear colour grab follows the opaque scene.
+     * @returns {{ before: FramePass[], middle: FramePass[], afterGrab: FramePass[] }|null} Passes to splice, or null
      * when no world drives this camera.
      */
-    buildCameraFramePasses(cameraComponent, renderTarget, clears) {
+    buildCameraFramePasses(cameraComponent, renderTarget, clears, sceneColorMap = false) {
         const state = this._cameras.get(cameraComponent);
         if (!state || !state.views.length) {
             return null;
@@ -1026,7 +1128,27 @@ class MeshletDirectorGroup {
         // the render-action path is not going to run for this camera
         state.passesAdded = true;
         state.builtKey = state.passKey;
-        return { before, middle };
+        const afterGrab = [];
+        if (sceneColorMap && !camera.shaderPassInfo) {
+            for (const pass of [state.solidPass, state.transmissionPass]) {
+                if (!pass.meshInstances.length) continue;
+                const shaders = ShaderPass.get(this.device);
+                const opaque = shaders.allocate('meshlet_opaque', { isForward: true });
+                state.drawPass1.shaderPass = opaque.index;
+                state.drawPass2.shaderPass = opaque.index;
+                const thin = pass === state.transmissionPass;
+                const name = `meshlet_${thin ? 'thin' : 'solid'}${state.useOcclusion ? '_depth' : ''}`;
+                const info = shaders.allocate(name, { isForward: true });
+                info.defines.set('MESHLET_TRANSMISSION', '');
+                if (thin) info.defines.set('MESHLET_THIN', '');
+                if (state.useOcclusion) info.defines.set('MESHLET_TRANSMISSION_DEPTH', '');
+                pass.shaderPass = info.index;
+                pass.setup(cameraComponent, renderTarget, lightLayer);
+                state.setupExit(pass, thin);
+                afterGrab.push(pass);
+            }
+        }
+        return { before, middle, afterGrab };
     }
 
     /**
@@ -1046,6 +1168,8 @@ class MeshletDirectorGroup {
      * @private
      */
     _addCameraPasses(state, cameraComponent, renderTarget, lightLayer, clears, before, middle) {
+        state.drawPass1.shaderPass = null;
+        state.drawPass2.shaderPass = null;
         if (state.swActive) before.push(state.swRasterPass1);
         if (state.swSplit) {
             state.exportPass1.setup(cameraComponent, renderTarget, lightLayer, clears);

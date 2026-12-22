@@ -236,6 +236,31 @@ describe('FramePassCameraFrame', function () {
         }
     });
 
+    it('refreshes the scene colour between borrowed transmission passes', function () {
+        const solid = new RenderPass(app.graphicsDevice);
+        const thin = new RenderPass(app.graphicsDevice);
+        app.renderer.meshletDirector = {
+            buildCameraFramePasses: (camera, target, clears, grab) => ({ before: [], middle: [], afterGrab: grab ? [solid, thin] : [] }),
+            wantsSceneDepth: () => false
+        };
+        try {
+            cameraFrame.rendering.sceneColorMap = true;
+            cameraFrame.update();
+            const frame = cameraFrame.renderPassCamera;
+            const passes = frame.beforePasses;
+            const start = passes.indexOf(frame.colorGrabPass);
+            expect(start).to.be.greaterThan(passes.indexOf(frame.scenePass));
+            expect(passes.slice(start, start + 4)).to.deep.equal([frame.colorGrabPass, solid, frame.colorGrabPass, thin]);
+            expect(passes.indexOf(frame.scenePassTransparent)).to.be.greaterThan(start + 3);
+        } finally {
+            app.renderer.meshletDirector = null;
+            cameraFrame.destroy();
+            cameraFrame = new CameraFrame(app, app.root.findByName('Camera').camera);
+            solid.destroy();
+            thin.destroy();
+        }
+    });
+
     it('renders each layer once when meshlets split a scene that also has a grab pass', function () {
         const before = new RenderPass(app.graphicsDevice);
         const middle = new FramePass(app.graphicsDevice);

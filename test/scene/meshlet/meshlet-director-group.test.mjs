@@ -3,6 +3,9 @@ import { expect } from 'chai';
 import { dressComputeDevice, makeMeshletResource } from './meshlet-test-utils.mjs';
 import { Mat4 } from '../../../src/core/math/mat4.js';
 import { Vec3 } from '../../../src/core/math/vec3.js';
+import { Preprocessor } from '../../../src/core/preprocessor.js';
+import { planWorlds } from '../../../src/framework/components/meshlet/meshlet-world-planner.js';
+import { PIXELFORMAT_DEPTH } from '../../../src/platform/graphics/constants.js';
 import { RenderTarget } from '../../../src/platform/graphics/render-target.js';
 import { Texture } from '../../../src/platform/graphics/texture.js';
 import { WebgpuReadbackPool } from '../../../src/platform/graphics/webgpu/webgpu-readback-pool.js';
@@ -11,11 +14,13 @@ import { LAYERID_WORLD, SHADOW_PCF3_32F, SHADOW_PCSS_32F } from '../../../src/sc
 import { GraphNode } from '../../../src/scene/graph-node.js';
 import { Light } from '../../../src/scene/light.js';
 import { StandardMaterial } from '../../../src/scene/materials/standard-material.js';
-import { MESHLET_BUCKET_COUNT, MESHLET_COUNTER, MESHLET_COUNTER_U32S, SHADOW_PROBE_COUNTER, SHADOW_RASTER as R } from '../../../src/scene/meshlet/constants.js';
+import { MESHLET_BUCKET_COUNT, MESHLET_BUCKET_MASKED, MESHLET_COUNTER, MESHLET_COUNTER_U32S, SHADOW_PROBE_COUNTER, SHADOW_RASTER as R } from '../../../src/scene/meshlet/constants.js';
 import { MeshletDirectorGroup } from '../../../src/scene/meshlet/meshlet-director-group.js';
 import { MESHLET_DIRECTOR_SETTINGS } from '../../../src/scene/meshlet/meshlet-director.js';
+import { OpenPBRMaterial } from '../../../src/scene/meshlet/meshlet-openpbr-material.js';
 import { MeshletShadowDemand } from '../../../src/scene/meshlet/meshlet-shadow-demand.js';
 import { MeshletVirtualShadow } from '../../../src/scene/meshlet/meshlet-virtual-shadow.js';
+import ltc from '../../../src/scene/shader-lib/wgsl/chunks/lit/frag/ltc.js';
 import { createApp } from '../../app.mjs';
 import { jsdomSetup, jsdomTeardown } from '../../jsdom.mjs';
 
@@ -90,6 +95,98 @@ describe('MeshletDirectorGroup', function () {
         group.assignInstanceOffsets();
         group.update(comp);
     };
+
+    it('partitions interleaved shaders into separate draws sharing one camera HZB', function () {
+        const resources = Array.from({ length: 3 }, () => makeMeshletResource(device, { materialFlags: 0 }));
+        resources[1].openPbrMaterials = [{ specular_ior: 1.7 }];
+        const groups = resources.map(resource => ({ resource, components: [] }));
+        const { plans } = planWorlds(groups, { poolBytes: 0, texturePoolBytes: 0 }, Infinity, [], []);
+        expect(plans.map(p => p.groups.length)).to.deep.equal([2, 1]);
+        group.setShadowViewBudget(10);
+        group.resize(plans.length);
+        group.occlusionEnabled = true;
+        const depthBuffer = new Texture(device, { width: 64, height: 64, format: PIXELFORMAT_DEPTH });
+        const rt = new RenderTarget({ depthBuffer });
+        cameraComponent.renderTarget = rt;
+        group.directors.forEach((director, i) => {
+            expect(director.shadowRenderer.maxShadowViews).to.equal(10);
+            for (const { resource } of plans[i].groups) {
+                director.world.addStreamedResource(resource, null, BASE_URL);
+            }
+            director.finalize();
+        });
+        group.assignInstanceOffsets();
+        group.update(comp);
+        const [standard, openPbr] = group.directors.map(d => d.world);
+        expect(standard.litMaterials[0]).to.be.instanceOf(StandardMaterial);
+        expect(openPbr.litMaterials[0]).to.be.instanceOf(OpenPBRMaterial);
+        expect(openPbr.litMaterials[0]).not.to.be.instanceOf(StandardMaterial);
+        for (const [world, scale] of [[standard, '16.0'], [openPbr, '1.0']]) {
+            for (const material of [...world.litMaterials, ...Object.values(world.litResolveMaterials)]) {
+                expect(material.getDefine('MESHLET_ANISOTROPY')).to.equal(world === openPbr);
+                const defines = ['LIT_AREA_LIGHT_RADIANCE', 'LIT_LTC_PERCEPTUAL_ROUGHNESS']
+                .filter(name => material.getDefine(name))
+                .map(name => `#define ${name}\n`).join('');
+                const shader = Preprocessor.run(defines + ltc);
+                expect(shader).to.include(`const areaDiffuseScale: f32 = ${scale};`);
+                expect(shader.includes('saturate(1.0 - gloss)')).to.equal(world === openPbr);
+            }
+        }
+        expect(openPbr.litMaterials[0].getParameter('materialTable').data).to.equal(openPbr.openPbrBuffer);
+        const state = group._cameras.get(cameraComponent);
+        const views = group.directors.map(d => d.views.get(cameraComponent));
+        for (const view of views) {
+            expect(view.useOcclusion).to.equal(true);
+            expect(view.hzb).to.equal(state.hzb);
+        }
+        for (const pass of [state.drawPass1, state.drawPass2]) {
+            expect(pass.meshInstances.map(mi => mi.material)).to.deep.equal([...standard.litMaterials, ...openPbr.litMaterials]);
+        }
+        rt.destroy();
+        depthBuffer.destroy();
+    });
+
+    it('replays only masked indirect ranges for solid and thin transmission after the grab', function () {
+        const director = group.directors[0];
+        for (const thin of [false, true]) {
+            const resource = makeMeshletResource(device, { materialFlags: 0 });
+            resource.openPbrMaterials = [{ transmission_weight: 1, geometry_thin_walled: thin }];
+            director.world.addStreamedResource(resource, null, BASE_URL);
+        }
+        group.occlusionEnabled = true;
+        const depthBuffer = new Texture(device, { width: 64, height: 64, format: PIXELFORMAT_DEPTH });
+        const colorBuffer = new Texture(device, { width: 64, height: 64 });
+        const rt = new RenderTarget({ colorBuffer, depthBuffer });
+        cameraComponent.renderTarget = rt;
+        director.finalize();
+        group.assignInstanceOffsets();
+        group.update(comp);
+        expect(director.world.indexWorst[MESHLET_BUCKET_MASKED]).to.be.greaterThan(0);
+        expect(director.world.indexWorst[0]).to.equal(0);
+        const state = group._cameras.get(cameraComponent);
+        const draws = director.views.get(cameraComponent).meshInstances;
+        const passes = group.buildCameraFramePasses(cameraComponent, rt, false, true);
+        expect(passes.afterGrab).to.deep.equal([state.solidPass, state.transmissionPass]);
+        expect(state.solidPass.shaderPass).not.to.equal(state.transmissionPass.shaderPass);
+        for (const pass of passes.afterGrab) {
+            expect(pass.meshInstances).to.deep.equal([draws[MESHLET_BUCKET_MASKED], draws[MESHLET_BUCKET_COUNT + MESHLET_BUCKET_MASKED]]);
+            expect(pass.meshInstances[0].getParameter('meshletTransmissionDepth').data).to.equal(state.hzb.texture);
+            const exit = pass.beforePasses[0];
+            expect(exit.meshInstances).to.equal(pass.meshInstances);
+            expect(exit.renderTarget).to.equal(state.exitTarget);
+            expect(exit.resizeSource).to.equal(rt);
+            expect(exit.depthStencilOps.clearDepth).to.equal(true);
+            expect(pass.meshInstances[0].getParameter('meshletExitMap').data).to.equal(state.exitTarget.colorBuffer);
+            expect(pass.depthStencilOps.clearDepth).to.equal(false);
+        }
+        const fallback = group.buildCameraFramePasses(cameraComponent, rt, false, false);
+        expect(fallback.afterGrab).to.deep.equal([]);
+        expect(state.drawPass1.shaderPass).to.equal(null);
+        expect(state.drawPass2.shaderPass).to.equal(null);
+        rt.destroy();
+        colorBuffer.destroy();
+        depthBuffer.destroy();
+    });
 
     it('registers with the renderer and hands every director its settings, including later ones', function () {
         expect(renderer.meshletDirector).to.equal(group);
