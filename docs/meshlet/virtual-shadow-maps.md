@@ -459,6 +459,68 @@ Three batches exceeded the output budget in both runs. These timings cover parti
 
 Across the four default runs, generated indirect index counts equalled three times the admitted triangle counts. All runs produced depth and the grid check found zero writes outside admitted pages. No default batch dropped or hit a traversal limit. Some refinements waited for streamed geometry.
 
+### Compute rasterisation
+
+By default the [compute raster](../../src/scene/meshlet/shaders/meshlet-shadow-raster-wgsl.js) draws the pages. It replaces the 1024² depth scratch, the index arena, the index pass and the per-page viewport draws. Admission, record emission, the depth axis, publishing and validation are unchanged. Set `MeshletShadowRaster#rasterMode` to `'hardware'` to restore the draw path. You can reach it through `shadowDemand.casters.raster` or `MeshletVirtualShadow#rasterMode`. Caldera and Zorah also accept `?vsmRaster=hardware`. A change applies from the next batch and frees the other path's resources.
+
+How the compute raster works:
+
+- **Scratch.** A u32 buffer holds one 128² block per scheduled page in batch order, 4 MiB for 64 pages. A clear pass resets only the batch's pages to the bits of depth 1.0.
+- **Dispatch.** Each world dispatches indirectly, one 64-lane workgroup per emitted (meshlet, page) record.
+- **Vertices.** The lanes transform the meshlet's vertices into the page's pixel space. Rows follow the hardware path's `RENDERTARGET_ORIGIN_BOTTOM` atlas, so row 0 is the +up edge. Positions snap to 1/256 pixel. Depth uses the same cluster-error offset away from the light.
+- **Triangles.** Each lane rasterises one triangle over its bounding box. Triangles whose box covers more than 64 pixel centres go to a workgroup queue. The whole workgroup then rasterises them, one row per lane, walking only the span that the edges leave.
+- **Raster rules.** Both sides are drawn with no bias. Depth outside [0, 1] is dropped, as hardware clipping does. `atomicMin` of the depth bits keeps the nearest sample, matching the LESSEQUAL test.
+- **Edges.** Edge functions are floating point, built from a canonical endpoint order. Two triangles sharing an edge therefore get exactly negated values, and the top-left rule gives each sample on that edge to exactly one of them. This holds for any triangle size; a 32-bit fixed-point edge function would overflow. Every product-sum on the edge path is an explicit `fma`. The two triangles can take different code paths (a lane's small triangle, the workgroup queue), and a compiler that contracted `a * b + c` on one path but not the other would round them differently and could leave a pinhole on the shared edge.
+- **Limits.** Without an index arena, admission allows 262,144 records (`COMPUTE_MAX_COPIES`, 4 MiB) against the hardware path's 65,536. The triangle budget per batch (`computeTriangleLimit`, default `COMPUTE_MAX_TRIANGLES`) bounds only a batch's work, and therefore the worst frame of a cold fill. Its default of 4,194,304 is the hardware path's budget, see the timings below.
+- **Statistics.** The check pass also totals the indices the emit passes reserved, so the probe's `rasterIndices` stays three times the admitted triangles in both modes.
+
+Memory: the hardware path allocates a 4 MiB depth texture, a 48 MiB index arena and 1 MiB of records (53 MiB). The compute path allocates a 4 MiB scratch and 4 MiB of records (8 MiB). The net saving is about 45 MiB.
+
+**Parity.** The parity check rasterised the same emitted records with both paths in hardware mode and compared texel by texel:
+
+| Scene | Texels compared | Coverage mismatches | Depth difference > 1e-4 of the depth range |
+| --- | ---: | ---: | ---: |
+| Zorah | 14.0 M | 14 | 381 |
+| Caldera | 83.8 M | 14 | 1,817 |
+| Zorah, with `fma` edges | 18.6 M | 29 | 494 |
+
+The depth range is 160 m on Zorah and 4.1 km on Caldera. The remaining depth differences are ties on silhouette edges.
+
+**Published atlases.** After full cold fills at the Zorah hero pose with `taa=0`, at the default limits:
+
+- Both paths admitted the same pages (27 overflowed batches each, 52 against 51 fill frames).
+- Compute and the hardware fill that admitted the same pages agree on all 280 pages to within 16 of 2.87 M texels. Images differ on 0.002% of pixels by more than 16 levels, the same as two hardware fills. This holds for the tent filter and for PCSS.
+- Admission differs slightly between runs. A hardware fill that overflowed 26 batches instead of 27 differs from both by about 3,000 texels in 3 pages.
+- With an 8 M triangle budget, compute overflows only 3 batches and draws the pages the hardware path retried at coarser caster LOD at full detail. That changes 0.13% of pixels, as finer self-shadowing on carved stone.
+- On Caldera one texel in 6.0 M differs in coverage.
+
+**Timings.** All measurements used Chrome 159 on an M3 Max at 3024×1594 with the dev engine. Variants alternated within one page. Cold fill means the cache is reset every 30 frames. Compare only within a run: the GPU's state drifted between runs, and Zorah's frame median ranged from 10 to 16 ms.
+
+Frame GPU medians at equal admitted work are the main result. Compute is neutral there. The no-detail Zorah run and the second Caldera run shared the GPU with another browser tab (Caldera frames took 15–16 ms instead of 9.6 ms), so only their differences within the run are meaningful:
+
+| Run | Hardware | Compute, 4 M budget | Compute, 8 M budget | Triangles admitted per frame (4 M) |
+| --- | ---: | ---: | ---: | ---: |
+| Zorah, pass detail, 3 rounds | 10.477 ms | 10.423 ms (−0.05, lower in all rounds) | 10.757 ms (+0.28, higher in all rounds) | 2.05 M against 2.08 M |
+| Zorah, no detail, 4 rounds | 11.177 ms | 11.027 ms (−0.15, lower in 3 of 4) | 11.385 ms (+0.21) | 2.09 M against 2.07 M |
+| Caldera, no detail, 3 rounds | 9.632 ms | 9.582 ms (−0.05) | | 754 k both |
+
+An 8 M budget fills Zorah in fewer frames (34–49 against 55–80) but costs 0.2–0.3 ms on every fill frame, and its worst raster frame rose from 1.2–1.3 ms to 1.7–2.0 ms. A 16 M budget filled in 38 frames with 3.6 ms raster frames. Raise `computeTriangleLimit` only when fill latency matters more than frame time.
+
+Per-pass costs per million admitted triangles are secondary. On this Apple GPU the pass timestamps overlap: in the compute variants part of the raster's cost moves into the next pass (`MeshletVisExport1` rose from 4.3 to 6.4–6.8 ms with pass detail on). Never sum pass timings to estimate a frame saving.
+
+| Scene | Hardware (indices + raster) | Compute raster |
+| --- | ---: | ---: |
+| Zorah | 0.065 + 0.192 ms | 0.168 ms |
+| Caldera | 0.061 + 0.231 ms | 0.351 ms, plus 0.066 ms page clear |
+
+Caldera's terrain casters have large triangles, so its compute raster passes cost about 20–30% more per triangle than the hardware path (0.562 against 0.367 + 0.080 ms in a second, 6-round run). At frame level the difference is within noise. The `fma` edges cost the same as plain expressions there: 0.562 against 0.569 ms per million triangles over 6 alternating rounds. The workgroup queue gives one lane per row, so a wide sliver one or two rows high is walked by a single lane. Splitting queued rows across lanes is the next thing to try there.
+
+A rotating camera (yaw ±45°) did not give a like-for-like comparison. Even with the cache reset at each switch, the compute variant rasterised fewer pages per frame (0.61 against 0.91) than the hardware variant, so no claim is made for it. A static pose rasterises nothing, so the two paths are identical there.
+
+The real benefits are about 45 MiB of memory, no index arena or index pass, and four times the record limit. The GPU time is the same.
+
+An `atomicLoad` test before `atomicMin` cost about 25% on Caldera and made no difference on Zorah, so it was removed. Thresholds of 4 and 16 for the workgroup queue were slower than 64. Thresholds of 64 and 256 performed the same. 32-lane workgroups performed the same as 64.
+
 ## Original design proposal and outstanding work
 
 Limit the experiment to one camera, one fixed directional light, static opaque meshlet casters, PCF3 and a sampleable final opaque depth attachment. Use the existing directional path for unsupported scenes, including mixed unsupported casters. Keep local lights and WebGL unchanged. The [Unreal virtual shadow map design](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine) is a useful reference for receiver requests and cached clipmaps. The scheduling here follows PlayCanvas's forward lighting order.

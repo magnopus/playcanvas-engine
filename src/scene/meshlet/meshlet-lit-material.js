@@ -1,4 +1,5 @@
-import { CULLFACE_NONE } from '../../platform/graphics/constants.js';
+import { CULLFACE_NONE, FUNC_ALWAYS, FUNC_EQUAL, FUNC_LESSEQUAL } from '../../platform/graphics/constants.js';
+import { DepthState } from '../../platform/graphics/depth-state.js';
 import { StandardMaterial } from '../materials/standard-material.js';
 import { MESHLET_BUCKET_MASKED, MESHLET_BUCKET_OPAQUE } from './constants.js';
 
@@ -55,4 +56,54 @@ function createMeshletLitMaterial(bucket, chunks) {
     return material;
 }
 
-export { createMeshletLitMaterial };
+/**
+ * The depth state of each kind of visibility buffer resolve (see
+ * {@link createMeshletLitResolveMaterial}).
+ */
+const RESOLVE_DEPTH = {
+    // gated by the stencil the export pass wrote: no depth test, so early stencil applies
+    stencil: [FUNC_ALWAYS, false],
+    // the export pass's exact depth, tested EQUAL after the hardware clusters
+    depth: [FUNC_EQUAL, false],
+    // the picker's: composites with the hardware draws by depth, drawn first
+    pick: [FUNC_LESSEQUAL, true]
+};
+
+/**
+ * Creates a lit visibility buffer resolve material: the engine-lit meshlet material with the
+ * visResolve chunk set of {@link buildMeshletLitChunks} - a full-screen triangle shading the
+ * software-rasterized pixels of one world (see MeshletDirector#rasterMode). Two-sided lighting
+ * is on for every pixel: the software rasterizer culled the one-sided bucket's back faces, so
+ * the facing (from the triangle's winding) only flips the two-sided bucket's normals.
+ *
+ * @param {object} chunks - The world's visResolve chunk set.
+ * @param {'stencil'|'depth'|'pick'} kind - 'stencil' shades where the export pass's stencil
+ * still marks a software pixel (the stencil test is set per mesh instance, with the phase as
+ * the reference); 'depth' re-exports the depth and tests it EQUAL, for targets without stencil;
+ * 'pick' is the picker's, depth tested LESSEQUAL against the hardware draws.
+ * @returns {StandardMaterial} The material.
+ * @ignore
+ */
+function createMeshletLitResolveMaterial(chunks, kind) {
+    const material = new StandardMaterial();
+    material.name = `MeshletLitResolve_${kind}`;
+    material.useMetalness = true;
+    material.diffuse.set(1, 1, 1);
+    material.metalness = 1;
+    material.gloss = 1;
+    material.cull = CULLFACE_NONE;
+    material.twoSidedLighting = true;
+    const [func, write] = RESOLVE_DEPTH[kind];
+    material.depthState = new DepthState(func, write);
+    material.setDefine('PICK_CUSTOM_ID', true);
+    material.setDefine('MESHLET_VISBUFFER_RESOLVE', true);
+    if (kind !== 'stencil') {
+        material.setDefine('MESHLET_VIS_FRAG_DEPTH', true);
+    }
+    material.getShaderChunks('wgsl').add(chunks);
+    material.shaderChunksVersion = '2.8';
+    material.update();
+    return material;
+}
+
+export { createMeshletLitMaterial, createMeshletLitResolveMaterial };

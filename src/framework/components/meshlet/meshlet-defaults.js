@@ -31,7 +31,9 @@ const MESHLET_DEFAULTS = {
     rootMinPixels: D.rootMinPixels,
     cssPixels: D.cssPixels,
     shadowRootMinPixels: D.shadowRootMinPixels,
-    fastLoad: D.fastLoad
+    fastLoad: D.fastLoad,
+    rasterMode: D.rasterMode,
+    swRasterMaxPixels: D.swRasterMaxPixels
 };
 
 export { MESHLET_DEFAULTS };

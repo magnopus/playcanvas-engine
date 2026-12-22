@@ -1,6 +1,7 @@
+import { Debug } from '../../core/debug.js';
 import {
     MESHLET_DATA as M, MESHLET_DATA_U32S, MESHLET_GPU as G, MESHLET_GPU_COUNT_BITS, MESHLET_GPU_FLAGS_SHIFT,
-    MESHLET_GPU_U32S
+    MESHLET_GPU_U32S, MESHLET_MAX_DRAW_VERTICES
 } from './constants.js';
 
 const COUNT_MAX = (1 << MESHLET_GPU_COUNT_BITS) - 1;
@@ -59,6 +60,8 @@ function packMeshletRecords(src, dst, count, first = 0) {
         if (vertices > 0xFFFF || corners > 0xFFFF || triangles > COUNT_MAX || vertexCount > COUNT_MAX) {
             throw new Error('MeshletWorld: a meshlet record exceeds the GPU record ranges (page-local offsets 16 bits, counts 9 bits).');
         }
+        // a drawn index addresses the meshlet's vertices in its low 8 bits (see MESHLET_DRAW_VERTEX_BITS)
+        Debug.assert(vertexCount <= MESHLET_MAX_DRAW_VERTICES, 'MeshletWorld: a meshlet has more vertices than a drawn index addresses (256).');
         dst[o + G.SPHERE] = src[b + M.SPHERE];
         dst[o + G.SPHERE + 1] = src[b + M.SPHERE + 1];
         dst[o + G.SPHERE + 2] = src[b + M.SPHERE + 2];

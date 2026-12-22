@@ -4,7 +4,7 @@
 // refines. Fly (WASD + mouse look, Shift/Ctrl for speed) or orbit and pan to watch residency
 // change; toggle occlusion to compare with and without two-phase HZB culling.
 //
-// `?asset=magoffice` loads a local office bake instead of the bunny, see
+// `?asset=bistro` or `?asset=magoffice` loads a local bake instead of the bunny, see
 // examples/assets/meshlets/README.md.
 //
 // @flag WEBGL_DISABLED
@@ -50,6 +50,7 @@ window.focus();
 const params = new URLSearchParams(location.search);
 const models = {
     bunny: { name: 'Bunny', url: './assets/meshlets/bunny-v2.glb' },
+    bistro: { name: 'Bistro', url: './assets/meshlets/bistro-v2.glb' },
     magoffice: { name: 'MagOffice', url: './assets/meshlets/magoffice_streamed.glb' }
 };
 const requestedAsset = params.get('asset') ?? '';
@@ -139,6 +140,11 @@ const cc = /** @type {CameraControls} */ (camera.script.create(CameraControls));
 const cameraFrame = new CameraFrame(app, camera.camera);
 cameraFrame.rendering.samples = 1;
 cameraFrame.bloom.enabled = false;
+// the Bistro's transmissive glass refracts the scene colour
+cameraFrame.rendering.sceneColorMap = assetName === 'bistro';
+// ?stencil=1: a stencil buffer, which gates the hybrid raster's lit resolve by stencil
+cameraFrame.rendering.stencil = params.get('stencil') === '1';
+if (cameraFrame.rendering.stencil && app.systems.meshlet.group) app.systems.meshlet.group.swShadeMode = 'stencil';
 cameraFrame.update();
 app.on('destroy', () => cameraFrame.destroy());
 
@@ -150,6 +156,9 @@ const shaderPasses = {
 };
 // Two-phase HZB occlusion builds its pyramid from the CameraFrame's single-sample scene depth.
 app.systems.meshlet.occlusion = true;
+// ?raster=hybrid: the experimental software rasterizer for small clusters (needs WebGPU's
+// atomic-vec2u-min-max feature)
+app.systems.meshlet.rasterMode = params.get('raster') === 'hybrid' ? 'hybrid' : 'hardware';
 data.set('data', { visualization: 'material', occlusion: true, threshold: 1, stats: '' });
 data.on('data.visualization:set', (value) => {
     camera.camera.setShaderPass(shaderPasses[value]);

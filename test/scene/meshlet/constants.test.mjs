@@ -7,10 +7,10 @@ import {
     MESHLET_COUNTER, MESHLET_COUNTER_CLEAR_U32S, MESHLET_DATA,
     MESHLET_BUCKET_OPAQUE_TWO_SIDED, MESHLET_COUNTER_U32S, MESHLET_CULL_SLICE, MESHLET_DATA_U32S,
     MESHLET_DISPATCH_WIDTH, MESHLET_FLAG_ALPHA_MASKED, MESHLET_FLAG_DAG_ROOT, MESHLET_FLAG_TWO_SIDED,
-    MESHLET_INDEX_WRITE_WORKGROUP,
+    MESHLET_DRAW_VERTEX_BITS, MESHLET_INDEX_WRITE_WORKGROUP, MESHLET_MAX_DRAW_RECORDS, MESHLET_MAX_DRAW_VERTICES,
     OBJECT_DATA, OBJECT_DATA_U32S, OBJECT_FLAG_HAS_TANGENTS, OBJECT_FLAG_HIDDEN, OBJECT_FLAG_HOVERED, OBJECT_FLAG_OUTLINED, PRIMITIVE_DATA,
     PAGE_HEADER, PAGE_HEADER_BYTES, PAGE_TABLE, PAGE_TABLE_FIELDS, RECORD_U32S, TEX_RESIDENCY_U32S, TEXEL_RATE_PER_MIP,
-    ROOT_LIST_U32S, claimPersistBase, claimWordCount
+    ROOT_LIST_U32S, SHADOW_PROBE_COUNTER, claimPersistBase, claimWordCount
 } from '../../../src/scene/meshlet/constants.js';
 import { MeshletInstanceList } from '../../../src/scene/meshlet/meshlet-instance-list.js';
 import { MeshletPrimitive, MeshletResource } from '../../../src/scene/meshlet/meshlet-resource.js';
@@ -92,7 +92,7 @@ describe('meshlet constants', function () {
         expect(Object.values(MATERIAL_SLOT).sort()).to.deep.equal([0, 1, 2, 3]);
         expect(TEX_RESIDENCY_U32S).to.equal(3);
         expect(MESHLET_MAX_UV_CHANNELS, 'per-instance lightmaps address UV channels 0-4').to.equal(5);
-        expect(new Set(Object.values(MESHLET_COLOR_MODE)).size).to.equal(3);
+        expect(new Set(Object.values(MESHLET_COLOR_MODE)).size).to.equal(Object.keys(MESHLET_COLOR_MODE).length);
     });
 
     it('lays the cut budget out in the cleared counter block, after the counters', function () {
@@ -101,6 +101,19 @@ describe('meshlet constants', function () {
         expect(new Set(words).size).to.equal(words.length);
         expect(CUT_BUDGET.INDICES_BASE).to.be.above(Math.max(...Object.values(MESHLET_COUNTER)));
         expect(Math.max(...words)).to.be.below(MESHLET_COUNTER_CLEAR_U32S);
+    });
+
+    it('keeps the phase-1 snapshot words out of the count-only probe aliases', function () {
+        const snapshot = [MESHLET_COUNTER.PHASE1_RECORDS];
+        for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) snapshot.push(MESHLET_COUNTER.PHASE1_COMMITTED_BASE + b);
+        for (const word of Object.values(SHADOW_PROBE_COUNTER)) expect(snapshot).to.not.include(word);
+        expect(MESHLET_COUNTER.PHASE1_COMMITTED_BASE).to.equal(MESHLET_COUNTER.PHASE1_RECORDS + 1);
+    });
+
+    it('sizes the draw index fields to the record and vertex limits', function () {
+        expect(MESHLET_MAX_DRAW_VERTICES).to.equal(256);
+        expect(MESHLET_MAX_DRAW_RECORDS * MESHLET_MAX_DRAW_VERTICES).to.equal(2 ** 32);
+        expect(MESHLET_DRAW_VERTEX_BITS).to.equal(8);
     });
 
     it('lays the counter blocks out contiguously, one word per bucket', function () {

@@ -77,11 +77,12 @@ const makeWorld = () => ({
     pagePool: storage()
 });
 
-const makeView = (singlePhase = false) => ({
+const makeView = (singlePhase = false) => withHwCapacity({
     singlePhase,
     recordCapacity: 100,
     rootListCapacity: 130,
     indexCapacity: [10, 20, 30],
+    hwIndexCapacity: null,
     countersBuffer: storage(MESHLET_COUNTER_U32S * 4),
     claimBitsBuffer: storage(64),
     rootListBuffer: storage(),
@@ -98,6 +99,21 @@ const makeView = (singlePhase = false) => ({
         }
     }))
 });
+
+// the index buffer's ranges follow the cut's capacity unless a test sets its own
+function withHwCapacity(view) {
+    delete view.hwIndexCapacity;
+    let hw = null;
+    Object.defineProperty(view, 'hwIndexCapacity', {
+        get() {
+            return hw ?? this.indexCapacity;
+        },
+        set(value) {
+            hw = value;
+        }
+    });
+    return view;
+}
 
 const planes = Float32Array.from({ length: 24 }, (_, i) => i + 1);
 const viewProj = Float32Array.from({ length: 16 }, (_, i) => 100 + i);
@@ -480,6 +496,18 @@ describe('MeshletCuller', function () {
         culler.bindIndexState(view);
         expect(culler.meshletCullPhase2.getParameter('indexCapacity2')).to.equal(33);
         expect(culler.indexWritePhase2.getParameter('drawIndices')).to.equal(view.indexBuffer);
+        // an index buffer sized to the hybrid raster's hardware subset: the cull reserves and the
+        // draws are placed in its ranges, the cut still charges the whole cut's capacity
+        view.hwIndexCapacity = [5, 6, 33];
+        culler.bindIndexState(view);
+        for (const compute of [culler.meshletCull, culler.meshletCullPhase2, culler.finalizeArgs, culler.finalizeArgsPhase2]) {
+            expect(compute.getParameter('indexCapacity0')).to.equal(5);
+            expect(compute.getParameter('indexCapacity1')).to.equal(6);
+        }
+        for (const compute of [...culler.rootAdmit, ...culler.queueStages.map(s => s.compute)]) {
+            expect(compute.getParameter('indexCapacity0')).to.equal(11);
+            expect(compute.getParameter('indexCapacity1')).to.equal(22);
+        }
         view.recordCapacity = 500;
         view.recordsBuffer = storage();
         view.selectedMeshletsBuffer = storage();

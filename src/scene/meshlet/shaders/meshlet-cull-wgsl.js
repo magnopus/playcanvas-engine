@@ -7,8 +7,10 @@
  * (`objectData[instance].flags`, `meshletSphere(mref)`, ...); their layouts are the
  * OBJECT_DATA / MESHLET_GPU enums in constants.js. The remaining raw buffers:
  * - counters: MESHLET_COUNTER.* — records, then per-bucket cursors, committed
- *   ends and unclamped demand (the demand block survives the phase-2 reset; the CPU grows the
- *   index buffer from it). Bucket order is opaque, opaque-two-sided, masked (MESHLET_BUCKET_*).
+ *   ends and unclamped demand (the CPU grows the index buffer from the demand). Bucket order is
+ *   opaque, opaque-two-sided, masked (MESHLET_BUCKET_*). Phase 2 appends its records and index
+ *   ranges after phase 1's (PHASE1_* snapshot where it starts), so a record index is unique
+ *   for the whole frame.
  * - cullParams: a uniform array<vec4f>, rows CULL_PARAMS.* (planes, camera, LOD, view-projection,
  *   streaming, view direction). orthoScale > 0 selects the orthographic LOD projection (shadow
  *   cascades); CULL_FLAG_NO_TEXEL_RATE suppresses the texture-mip feedback.
@@ -22,10 +24,11 @@
  */
 
 import {
-    CULL_FLAG_NO_TEXEL_RATE, CULL_PARAMS, CUT_BUDGET, INDIRECT_DRAW_U32S, MESHLET_BUCKET_OPAQUE,
-    MESHLET_CELL_CULL_WORKGROUP, MESHLET_COUNTER, MESHLET_CULL_SLICE, MESHLET_INDEX_WRITE_WORKGROUP,
-    MESHLET_INDEX_WRITE_RECORDS, MESHLET_VISIBLE_CELLS_BASE, OBJECT_FLAG_HAS_TANGENTS, OBJECT_FLAG_HAS_COLORS,
-    SHADOW_PROBE_COUNTER, TEXEL_RATE_PER_MIP
+    CULL_FLAG_NO_TEXEL_RATE, CULL_PARAMS, CUT_BUDGET, INDIRECT_DRAW_U32S, MESHLET_BUCKET_COUNT, MESHLET_BUCKET_MASKED,
+    MESHLET_BUCKET_OPAQUE, MESHLET_CELL_CULL_WORKGROUP, MESHLET_COUNTER, MESHLET_CULL_SLICE, MESHLET_INDEX_WRITE_WORKGROUP,
+    MESHLET_INDEX_WRITE_RECORDS, MESHLET_SW_LIST, MESHLET_SW_MAX_TRIANGLE_PIXELS, MESHLET_SW_RECORD, MESHLET_VISIBLE_CELLS_BASE, OBJECT_FLAG_HAS_TANGENTS,
+    OBJECT_FLAG_HAS_COLORS, OBJECT_FLAG_HOVERED, OBJECT_FLAG_LIGHTMAPPED, OBJECT_FLAG_OUTLINED, SHADOW_PROBE_COUNTER,
+    TEXEL_RATE_PER_MIP
 } from '../constants.js';
 import {
     meshletBucketWGSL, meshletCullParamsWGSL, meshletCullVolumeWGSL, meshletDispatchArgsWGSL, meshletDispatchGroupWGSL,
@@ -34,6 +37,9 @@ import {
 import {
     meshletObjectDataWGSL, meshletPageLayoutWGSL, meshletRecordPoolWGSL, meshletRecordsWGSL, meshletStructsWGSL
 } from './meshlet-page-wgsl.js';
+
+// instances the hybrid raster keeps on the hardware rasterizer whatever their size
+const MESHLET_SW_HARDWARE_FLAGS = OBJECT_FLAG_LIGHTMAPPED | OBJECT_FLAG_OUTLINED | OBJECT_FLAG_HOVERED;
 
 /**
  * Cell culling: one thread per spatial cell (see MeshletCells). Appends the cells whose
@@ -136,6 +142,26 @@ export const meshletCullWGSL = /* wgsl */ `
     #endif
     var<storage, read_write> visBits : array<atomic<u32>>;
     var hzbTexture : texture_2d<f32>;
+    #ifdef MESHLET_SW_RASTER
+    // hybrid raster: clusters at most swMaxPixels across go to the software work list (see
+    // meshlet-sw-raster-wgsl.js); swStats counts the triangles sent each way. swCountDemand
+    // marks the dispatch that meters the hardware subset's index demand: phase 2 of a two-phase
+    // frame, or the single phase. A frame whose pyramid is not valid yet runs phase 0 and then
+    // phase 2 anyway, and only the first of those counts.
+    uniform swMaxPixels : f32;
+    uniform swStats : u32;
+    uniform swCountDemand : u32;
+    var<storage, read_write> swList : array<atomic<u32>>;
+
+    fn swAppend(recordIndex : u32, instance : u32, mref : u32, bucket : u32, triangleCount : u32) {
+        records[recordIndex] = MeshletRecord(instance, mref, ${MESHLET_SW_RECORD}u, bucket);
+        let slot = atomicAdd(&swList[${MESHLET_SW_LIST.COUNT}u], 1u);
+        atomicStore(&swList[${MESHLET_SW_LIST.HEADER}u + slot], recordIndex);
+        if (uniform.swStats != 0u) {
+            atomicAdd(&swList[${MESHLET_SW_LIST.TRIANGLES}u], triangleCount);
+        }
+    }
+    #endif
 
     fn viewProj() -> mat4x4f {
         return mat4x4f(uniform.cullParams[${CULL_PARAMS.VIEW_PROJ}u], uniform.cullParams[${CULL_PARAMS.VIEW_PROJ + 1}u], uniform.cullParams[${CULL_PARAMS.VIEW_PROJ + 2}u], uniform.cullParams[${CULL_PARAMS.VIEW_PROJ + 3}u]);
@@ -270,6 +296,33 @@ export const meshletCullWGSL = /* wgsl */ `
             #endif
         }
         #else
+        #ifdef MESHLET_SW_RASTER
+        // Software if the bucket needs no alpha test, the instance has no lightmap (the resolve
+        // has no lightmap path) and is not outlined (the outline redraws the hardware draws), the
+        // cluster is wholly beyond the near plane (every vertex projects with a positive w) and
+        // small on screen - measured like the texel rate, from the cluster's near edge.
+        let nearPlane = uniform.cullParams[${CULL_PARAMS.PLANES + 5}u];
+        let swEligible = uniform.swMaxPixels > 0.0 && bucket != ${MESHLET_BUCKET_MASKED}u &&
+                         (objectData[instance].flags & ${MESHLET_SW_HARDWARE_FLAGS}u) == 0u &&
+                         dot(nearPlane.xyz, center) + nearPlane.w > radius;
+        let toCenter = center - camPos;
+        let centerDist = length(toCenter);
+        let clusterPx = 2.0 * radius * projScale / max(centerDist - radius, 1e-4);
+        // clusterPx is the size on the view axis. Off axis a sphere projects up to 1 / cos^2 of
+        // its angle to the axis larger (along the radial direction), 2.5x in a 16:9 60 degree
+        // frustum's corner: the software raster's triangle limit is held against that size
+        let axisCos = select(dot(toCenter, uniform.cullParams[${CULL_PARAMS.VIEW_DIR}u].xyz) / max(centerDist, 1e-4), 1.0, orthoScale > 0.0);
+        let swScreenPx = clusterPx / max(axisCos * axisCos, 1e-2);
+        let swFits = swEligible && swScreenPx <= ${MESHLET_SW_MAX_TRIANGLE_PIXELS / 2}.0;
+        let swSized = swFits && clusterPx <= uniform.swMaxPixels;
+        // The hardware subset's index demand, which the view sizes its index buffer to: every
+        // hardware-sized cluster of the cut in the frustum, visible or not, so occlusion cannot
+        // shrink the buffer under next frame's disocclusions. Phase 2 tests the whole cut again,
+        // so it counts alone; a single-phase view counts in its only phase (see swCountDemand).
+        if (!swSized && uniform.swCountDemand != 0u) {
+            atomicAdd(&counters[${MESHLET_COUNTER.HW_DEMAND_BASE}u + bucket], meshletTriangleCount(mref) * 3u);
+        }
+        #endif
         // two-phase occlusion via the persistent visibility bit of this (instance, meshlet)
         // pair. Phase 1 draws what the bit says was visible; phase 2 tests survivors against the
         // HZB built from phase 1's depth, draws only the newly visible remainder and updates the
@@ -333,11 +386,34 @@ export const meshletCullWGSL = /* wgsl */ `
         if (recordIndex >= uniform.recordCapacity) {
             return;
         }
+        #ifdef MESHLET_SW_RASTER
+        if (swSized) {
+            swAppend(recordIndex, instance, mref, bucket, triangleCount);
+            return;
+        }
+        #endif
         let cursor = atomicAdd(&counters[${MESHLET_COUNTER.CURSOR_BASE}u + bucket], indexNeed);
         if (cursor + indexNeed > capacity) {
+            #ifdef MESHLET_SW_RASTER
+            // The index buffer is sized to the hardware subset's demand, read back a few frames
+            // late, so a sudden rise (the camera closing in) can outrun it. Rasterize in software
+            // what can be rather than drop it - a dropped cluster is a hole in this frame's depth
+            // and the HZB built from it. Up to the size whose triangles the software raster
+            // still walks: half its triangle limit on screen, off-axis growth included (swFits).
+            if (swFits) {
+                atomicAdd(&counters[${MESHLET_COUNTER.SW_DEMOTED}u], 1u);
+                swAppend(recordIndex, instance, mref, bucket, triangleCount);
+                return;
+            }
+            #endif
             records[recordIndex] = MeshletRecord(instance, mref, 0xffffffffu, bucket);
             return;
         }
+        #ifdef MESHLET_SW_RASTER
+        if (uniform.swStats != 0u) {
+            atomicAdd(&swList[${MESHLET_SW_LIST.HW_TRIANGLES}u], triangleCount);
+        }
+        #endif
         atomicMax(&counters[${MESHLET_COUNTER.COMMITTED_BASE}u + bucket], cursor + indexNeed);
         let baseIndexOffset = meshletBucketBase(bucket) + cursor;
 
@@ -347,8 +423,10 @@ export const meshletCullWGSL = /* wgsl */ `
 `;
 
 /**
- * Finalizes the frame's GPU-written arguments: one DrawIndexedIndirectArgs per bucket and the
- * index-write pass's indirect dispatch args. One thread.
+ * Finalizes the phase's GPU-written arguments: one DrawIndexedIndirectArgs per bucket and the
+ * index-write pass's indirect dispatch args. Phase 2 appends after phase 1, so each draw covers
+ * the bucket's committed range past the phase-1 snapshot (zero in phase 1, whose counters were
+ * cleared), and only the phase's own records count as rendered. One thread.
  */
 export const finalizeArgsWGSL = /* wgsl */ `
     uniform drawSlot0 : u32;
@@ -365,28 +443,30 @@ export const finalizeArgsWGSL = /* wgsl */ `
 
     ${meshletDispatchArgsWGSL}
 
-    fn writeDraw(slot : u32, indexCount : u32, firstIndex : u32) {
+    fn writeDraw(slot : u32, bucket : u32, bucketBase : u32) {
+        // committed ends are contiguous: once a reservation overflows, every later reservation
+        // starts beyond it and overflows too, so [phase-1 end, committedEnd) is fully written
+        let start = atomicLoad(&counters[${MESHLET_COUNTER.PHASE1_COMMITTED_BASE}u + bucket]);
+        let end = atomicLoad(&counters[${MESHLET_COUNTER.COMMITTED_BASE}u + bucket]);
         let base = slot * ${INDIRECT_DRAW_U32S}u;
-        indirectDraw[base + 0u] = indexCount;
+        indirectDraw[base + 0u] = end - start;
         indirectDraw[base + 1u] = 1u;
-        indirectDraw[base + 2u] = firstIndex;
+        indirectDraw[base + 2u] = bucketBase + start;
         indirectDraw[base + 3u] = 0u;
         indirectDraw[base + 4u] = 0u;
     }
 
     @compute @workgroup_size(1)
     fn main() {
-        // committed ends are contiguous: once a reservation overflows, every later reservation
-        // starts beyond it and overflows too, so [0, committedEnd) is fully written
-        writeDraw(uniform.drawSlot0, atomicLoad(&counters[${MESHLET_COUNTER.COMMITTED_BASE}u]), 0u);
-        writeDraw(uniform.drawSlot1, atomicLoad(&counters[${MESHLET_COUNTER.COMMITTED_BASE + 1}u]), uniform.indexCapacity0);
-        writeDraw(uniform.drawSlot2, atomicLoad(&counters[${MESHLET_COUNTER.COMMITTED_BASE + 2}u]),
-                  uniform.indexCapacity0 + uniform.indexCapacity1);
+        writeDraw(uniform.drawSlot0, 0u, 0u);
+        writeDraw(uniform.drawSlot1, 1u, uniform.indexCapacity0);
+        writeDraw(uniform.drawSlot2, 2u, uniform.indexCapacity0 + uniform.indexCapacity1);
 
         // record demand is the whole cut's, charged and rejected, not just what this phase drew
         atomicMax(&counters[${MESHLET_COUNTER.RECORD_DEMAND}u],
                   atomicLoad(&counters[${CUT_BUDGET.RECORDS}u]) + atomicLoad(&counters[${CUT_BUDGET.REJECTED_RECORDS}u]));
-        let recordCount = min(atomicLoad(&counters[${MESHLET_COUNTER.RECORDS}u]), uniform.recordCapacity);
+        let firstRecord = min(atomicLoad(&counters[${MESHLET_COUNTER.PHASE1_RECORDS}u]), uniform.recordCapacity);
+        let recordCount = min(atomicLoad(&counters[${MESHLET_COUNTER.RECORDS}u]), uniform.recordCapacity) - firstRecord;
         atomicAdd(&counters[${MESHLET_COUNTER.RENDERED}u], recordCount);
         // index write: MESHLET_INDEX_WRITE_RECORDS records per workgroup
         meshletWriteDispatch(uniform.dispatchSlot, (recordCount + ${MESHLET_INDEX_WRITE_RECORDS - 1}u) / ${MESHLET_INDEX_WRITE_RECORDS}u);
@@ -396,7 +476,8 @@ export const finalizeArgsWGSL = /* wgsl */ `
 /**
  * Index generation: each workgroup expands MESHLET_INDEX_WRITE_RECORDS surviving records, a
  * slice of threads per record, from the meshlet's u8 corner stream in the page pool into the
- * global index buffer as (recordIndex << 8) | localVertex.
+ * global index buffer as (recordIndex << 8) | localVertex. Covers the phase's own records: those
+ * past the phase-1 snapshot (all of them in phase 1, whose snapshot is zero).
  */
 export const indexWriteWGSL = /* wgsl */ `
     ${meshletStructsWGSL}
@@ -415,8 +496,12 @@ export const indexWriteWGSL = /* wgsl */ `
     ${meshletPageLayoutWGSL}
     ${meshletDispatchGroupWGSL}
 
+    fn phaseFirstRecord() -> u32 {
+        return min(atomicLoad(&counters[${MESHLET_COUNTER.PHASE1_RECORDS}u]), uniform.recordCapacity);
+    }
+
     fn meshletItemGroups() -> u32 {
-        let recordCount = min(atomicLoad(&counters[${MESHLET_COUNTER.RECORDS}u]), uniform.recordCapacity);
+        let recordCount = min(atomicLoad(&counters[${MESHLET_COUNTER.RECORDS}u]), uniform.recordCapacity) - phaseFirstRecord();
         return (recordCount + ${MESHLET_INDEX_WRITE_RECORDS - 1}u) / ${MESHLET_INDEX_WRITE_RECORDS}u;
     }
 
@@ -425,18 +510,23 @@ export const indexWriteWGSL = /* wgsl */ `
     fn meshletItem(workgroupId : vec3u, localId : vec3u) {
         let lanes = ${MESHLET_INDEX_WRITE_WORKGROUP / MESHLET_INDEX_WRITE_RECORDS}u;
         let lane = localId.x % lanes;
-        let recordIndex = meshletGroupIndex(workgroupId) * ${MESHLET_INDEX_WRITE_RECORDS}u + localId.x / lanes;
-        let recordCount = min(atomicLoad(&counters[${MESHLET_COUNTER.RECORDS}u]), uniform.recordCapacity);
-        if (recordIndex >= recordCount) {
+        let recordIndex = phaseFirstRecord() + meshletGroupIndex(workgroupId) * ${MESHLET_INDEX_WRITE_RECORDS}u + localId.x / lanes;
+        let recordEnd = min(atomicLoad(&counters[${MESHLET_COUNTER.RECORDS}u]), uniform.recordCapacity);
+        if (recordIndex >= recordEnd) {
             return;
         }
 
         let instance = records[recordIndex].instance;
         let mref = records[recordIndex].mref;
         let baseIndexOffset = records[recordIndex].baseIndexOffset;
+        // drawn by the software rasterizer (hybrid raster mode), so it has no index range
+        if (baseIndexOffset == ${MESHLET_SW_RECORD}u) {
+            return;
+        }
         if (baseIndexOffset == 0xffffffffu) {
             if (lane == 0u) {
                 atomicSub(&counters[${MESHLET_COUNTER.RENDERED}u], 1u);
+                atomicAdd(&counters[${MESHLET_COUNTER.DROPPED}u], 1u);
             }
             return;
         }
@@ -466,21 +556,22 @@ export const indexWriteWGSL = /* wgsl */ `
 `;
 
 /**
- * Resets the record/index counters between the phase-1 and phase-2 cull dispatches, keeping the
- * work item count. Runs in-encoder (queue.writeBuffer would land before the whole frame). One
- * thread.
+ * Starts phase 2 between the phase-1 and phase-2 cull dispatches: snapshots the record count and
+ * the per-bucket committed ends, so phase 2 appends its records and index ranges after phase 1's
+ * and its finalize and index write cover only its own. Nothing is reset - the record count and
+ * the index cursors carry on - so every record index (and every index drawn from it) stays valid
+ * for the whole frame, which the pick redraw of both phases relies on. Capacity is unaffected:
+ * the cut charged the whole cut against it, and the two phases draw disjoint parts of the cut.
+ * Runs in-encoder (queue.writeBuffer would land before the whole frame). One thread.
  */
 export const resetPhase2WGSL = /* wgsl */ `
     var<storage, read_write> counters : array<atomic<u32>>;
 
     @compute @workgroup_size(1)
     fn main() {
-        // the record count, the per-bucket cursors and the per-bucket committed ends. The
-        // unclamped demand counters deliberately survive: the CPU reads them back to size the
-        // index buffer and must see the frame's whole demand, not just phase 2's.
-        atomicStore(&counters[${MESHLET_COUNTER.RECORDS}u], 0u);
-        for (var i = ${MESHLET_COUNTER.CURSOR_BASE}u; i < ${MESHLET_COUNTER.DEMAND_BASE}u; i++) {
-            atomicStore(&counters[i], 0u);
+        atomicStore(&counters[${MESHLET_COUNTER.PHASE1_RECORDS}u], atomicLoad(&counters[${MESHLET_COUNTER.RECORDS}u]));
+        for (var b = 0u; b < ${MESHLET_BUCKET_COUNT}u; b++) {
+            atomicStore(&counters[${MESHLET_COUNTER.PHASE1_COMMITTED_BASE}u + b], atomicLoad(&counters[${MESHLET_COUNTER.COMMITTED_BASE}u + b]));
         }
     }
 `;

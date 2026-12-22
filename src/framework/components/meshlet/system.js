@@ -746,6 +746,55 @@ class MeshletComponentSystem extends ComponentSystem {
     }
 
     /**
+     * Sets how meshlet clusters are rasterized (experimental). 'hardware' (the default) draws
+     * every cluster through the GPU rasterizer. 'hybrid' rasterizes clusters
+     * smaller on screen than {@link swRasterMaxPixels} in a compute shader into a 64-bit
+     * visibility buffer, exports its depth and shades its pixels with the lit backend in a
+     * full-screen pass; the rest draw through the GPU rasterizer. It needs WebGPU's
+     * atomic-vec2u-min-max feature and a perspective camera without multi-sampling or XR;
+     * otherwise every cluster draws through the GPU rasterizer. Hybrid pays off on views of many
+     * small clusters, and costs time on light ones (see MeshletDirector#rasterMode).
+     *
+     * @type {string}
+     * @ignore
+     */
+    set rasterMode(value) {
+        if (this.group) this.group.rasterMode = value;
+    }
+
+    /**
+     * Gets how meshlet clusters are rasterized.
+     *
+     * @type {string}
+     * @ignore
+     */
+    get rasterMode() {
+        return this._group?.rasterMode ?? MESHLET_DEFAULTS.rasterMode;
+    }
+
+    /**
+     * Sets the projected cluster size, in render target pixels, at or below which the 'hybrid'
+     * {@link rasterMode} rasterizes a cluster in software. 0 sends every cluster to hardware.
+     * Defaults to 32.
+     *
+     * @type {number}
+     * @ignore
+     */
+    set swRasterMaxPixels(value) {
+        if (this.group) this.group.swRasterMaxPixels = value;
+    }
+
+    /**
+     * Gets the projected cluster size below which the hybrid raster mode uses software.
+     *
+     * @type {number}
+     * @ignore
+     */
+    get swRasterMaxPixels() {
+        return this._group?.swRasterMaxPixels ?? MESHLET_DEFAULTS.swRasterMaxPixels;
+    }
+
+    /**
      * Sets the projected size on screen, in pixels, below which an instance casts no meshlet
      * shadow. Far-reaching shadow cascades cover most of the world, and every caster they admit
      * costs at least its coarsest level; skipping casters this small keeps them from taking the

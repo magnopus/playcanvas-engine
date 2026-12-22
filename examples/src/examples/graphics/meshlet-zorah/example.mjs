@@ -21,6 +21,11 @@
 //   ?ssao=0                    start with SSAO off
 //   ?taa=0                     start with TAA off (SSAO keeps one sampling pattern): repeatable
 //                              frames for A/B screenshots and benchmarks
+//   ?raster=hardware           rasterize every cluster in hardware (default: hybrid, small clusters in
+//                              software where the device has the atomic-vec2u-min-max feature)
+//   ?vsmRaster=hardware        rasterize virtual shadow pages with indexed draws (default: compute)
+//   ?stencil=1                 give the scene target a stencil buffer and gate the hybrid raster's
+//                              lit resolve by stencil, not by an EQUAL depth test
 //   ?cache=1                   keep fetched bytes in an OPFS cache (a reload reads from disk)
 //   ?textures=0                skip the streamed textures, geometry only
 //   ?threshold=<px>            DAG LOD error threshold in pixels (default 1)
@@ -177,6 +182,8 @@ if (params.get('worldMeshlets')) {
 app.systems.meshlet.occlusion = true;
 app.systems.meshlet.cssPixels = true;
 app.systems.meshlet.deferRebuildWhileLoading = true;
+// the experimental software rasterizer for small clusters; ?raster=hardware turns it off
+app.systems.meshlet.rasterMode = params.get('raster') === 'hardware' ? 'hardware' : 'hybrid';
 
 // Manifest model URLs are relative to assets/meshlets, not the manifest directory.
 const assetBase = new URL('../', manifestUrl);
@@ -563,6 +570,8 @@ const shadowDemand = (probeCasters || params.get('shadowDemand') === '1') && dev
     : null;
 if (shadowDemand) {
     app.systems.meshlet.group.shadowDemand = shadowDemand;
+    // ?vsmRaster=hardware rasterizes the shadow pages with indexed draws instead of the compute raster
+    if (shadowDemand.casters?.raster && params.get('vsmRaster') === 'hardware') shadowDemand.casters.raster.rasterMode = 'hardware';
     if (shadowDemand.casters?.virtual) {
         shadowDemand.casters.virtual.enabled = params.get('shadows') !== '0';
         shadowDemand.casters.virtual.temporal = params.get('pcssTemporal') === '1';
@@ -571,6 +580,9 @@ if (shadowDemand) {
 
 const cameraFrame = new CameraFrame(app, camera.camera);
 cameraFrame.rendering.samples = 1;
+// ?stencil=1: a stencil buffer, which gates the hybrid raster's lit resolve by stencil
+cameraFrame.rendering.stencil = params.get('stencil') === '1';
+if (cameraFrame.rendering.stencil && app.systems.meshlet.group) app.systems.meshlet.group.swShadeMode = 'stencil';
 // an HDR canvas takes the scene values as they are, tone mapping would clip them
 cameraFrame.rendering.toneMapping = device.isHdr ? TONEMAP_NONE : TONEMAP_ACES2;
 cameraFrame.bloom.enabled = false;

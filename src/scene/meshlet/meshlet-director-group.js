@@ -1,5 +1,8 @@
 import { Debug } from '../../core/debug.js';
-import { MESHLET_BUCKET_COUNT } from './constants.js';
+import { Mat4 } from '../../core/math/mat4.js';
+import { BUFFERUSAGE_COPY_DST } from '../../platform/graphics/constants.js';
+import { StorageBuffer } from '../../platform/graphics/storage-buffer.js';
+import { MESHLET_BUCKET_COUNT, MESHLET_COLOR_MODE, MESHLET_SW_MAX_RECORDS } from './constants.js';
 import { FramePassMeshletCompute } from './frame-pass-meshlet-compute.js';
 import { MeshletCullShaders } from './meshlet-cull-shaders.js';
 import { MeshletDirector, MESHLET_DIRECTOR_SETTINGS } from './meshlet-director.js';
@@ -9,6 +12,7 @@ import { MAX_CONCURRENT_FETCHES, MeshletFetchScheduler } from './streaming/meshl
 
 /**
  * @import { ByteCache } from '../../platform/net/byte-cache.js'
+ * @import { Compute } from '../../platform/graphics/compute.js'
  * @import { CameraComponent } from '../../framework/components/camera/component.js'
  * @import { Color } from '../../core/math/color.js'
  * @import { ForwardRenderer } from '../renderer/forward-renderer.js'
@@ -56,19 +60,128 @@ class MeshletGroupCamera {
     passesAdded = false;
 
     /**
+     * Whether this frame's views rasterize small clusters in software (hybrid raster mode, see
+     * MeshletDirector#rasterMode): the software raster passes and the visibility buffer resolves
+     * are part of the frame. Every view of the camera decides alike.
+     *
+     * @type {boolean}
+     */
+    swActive = false;
+
+    /**
+     * The software pixel resolves render in passes of their own (MeshletVisExport1/2) rather
+     * than at the start of the draw passes, so the GPU profiler times them apart. Only while the
+     * profiler details passes: the extra pass boundaries cost a store and load of the targets
+     * (Apple M3 Max at 3024x1594: no measurable difference on the Zorah hero view, about 0.5 ms
+     * on a light scene), so take the hybrid raster's fixed cost from runs without pass detail.
+     *
+     * @type {boolean}
+     */
+    swSplit = false;
+
+    /** @type {string} - the pass layout key a CameraFrame last built (see {@link passKey}). */
+    builtKey = '';
+
+    /**
+     * The visibility buffer: one 64-bit word per pixel of the scene target, written by the
+     * software rasterizer (see meshlet-sw-raster-wgsl.js) and read by the resolves.
+     *
+     * @type {StorageBuffer|null}
+     */
+    visBuffer = null;
+
+    visWidth = 0;
+
+    visHeight = 0;
+
+    /** @type {FramePassMeshletCompute} - clears the visibility buffer and rasterizes phase 1. */
+    swRasterPass1;
+
+    /** @type {RenderPassMeshletDraw} - the phase-1 resolves, when split. */
+    exportPass1;
+
+    /** @type {RenderPassMeshletDraw} - the phase-2 resolves, when split. */
+    exportPass2;
+
+    /** @type {GraphicsDevice} */
+    device;
+
+    /** @type {ForwardRenderer|null} */
+    renderer;
+
+    /** @type {CameraComponent|null} @private */
+    _cameraComponent = null;
+
+    /** @private */
+    _swViewProj = new Mat4();
+
+    /** @private */
+    _swProjection = new Mat4();
+
+    /**
+     * Width, height, front-face sign and phase, one per phase (uniforms land at dispatch).
+     *
+     * @private
+     */
+    _swViewport = [new Float32Array(4), new Float32Array(4)];
+
+    /**
+     * The scene depth of 1/w: x + y / w (the resolves take a per-view copy carrying their
+     * world's SWRASTER tint flag).
+     *
+     * @private
+     */
+    _swDepth = new Float32Array(4);
+
+    /** @type {Compute[]} @private */
+    _swComputes = [];
+
+    /**
+     * Scratch of MeshletDirectorGroup#buildCameraPasses: the passes ahead of the scene's opaque
+     * layers, those between the opaque and transparent halves, and the camera clear.
+     *
+     * @ignore
+     */
+    _passesBefore = [];
+
+    /** @ignore */
+    _passesMiddle = [];
+
+    /** @ignore */
+    _clears = { clearColor: false, clearDepth: false, clearStencil: false };
+
+    /**
+     * How the lit resolves find their pixels: 'stencil' gates them by stencil when the target
+     * has a stencil buffer and by the exported depth otherwise; 'depth' always by the depth (see
+     * MeshletView#setSwShade). Set from MeshletDirectorGroup#swShadeMode.
+     *
+     * @type {string}
+     */
+    shadeMode = 'depth';
+
+    /**
      * @param {GraphicsDevice} device - The graphics device.
      * @param {ForwardRenderer|null} renderer - The forward renderer.
      */
     constructor(device, renderer) {
+        this.device = device;
+        this.renderer = renderer;
         this.hzb = new MeshletHzb(device);
         this.drawPass1 = new RenderPassMeshletDraw(device, renderer, 'MeshletDrawPhase1');
         this.drawPass2 = new RenderPassMeshletDraw(device, renderer, 'MeshletDrawPhase2');
+        this.exportPass1 = new RenderPassMeshletDraw(device, renderer, 'MeshletVisExport1');
+        this.exportPass2 = new RenderPassMeshletDraw(device, renderer, 'MeshletVisExport2');
+        // the frame graph merges a pass with the next one rendering to the same target, which
+        // would time both under one name: a callback between them keeps them apart
+        this.exportPass1.onAfter = this.exportPass2.onAfter = () => {};
         this.hzbMipsPass = new FramePassMeshletCompute(device, 'MeshletHzbMips', () => this.hzb.buildMips());
+        this.swRasterPass1 = new FramePassMeshletCompute(device, 'MeshletSwRaster1', () => this._swRaster(1));
         // every world's phase 2 reads the same pyramid, built once from all of their phase-1 draws
         this.cullPhase2Pass = new FramePassMeshletCompute(device, 'MeshletCullPhase2', () => {
             for (const view of this.views) {
                 if (view.useOcclusion && view.culler) view.culler.dispatchPhase2();
             }
+            if (this.swActive) this._swRaster(2);
         });
     }
 
@@ -76,9 +189,105 @@ class MeshletGroupCamera {
         this.hzb.destroy();
         this.drawPass1.destroy();
         this.drawPass2.destroy();
+        this.exportPass1.destroy();
+        this.exportPass2.destroy();
         this.hzbMipsPass.destroy();
+        this.swRasterPass1.destroy();
         this.cullPhase2Pass.destroy();
+        this.visBuffer?.destroy();
+        this.visBuffer = null;
         this.views = [];
+    }
+
+    /**
+     * The layout of the passes this frame needs: a CameraFrame caches its pass chain, so a
+     * change rebuilds it.
+     *
+     * @type {string}
+     */
+    get passKey() {
+        // the occlusion passes rebuild it through the director (see _setupOcclusion)
+        return `${this.swActive}_${this.swSplit}`;
+    }
+
+    /**
+     * Rasterizes one phase of every software view's clusters into the visibility buffer, and
+     * points their resolves at it. Phase 1 (from {@link swRasterPass1}, before the phase-1 draw)
+     * first sizes the buffer to the scene target and clears it; phase 2 (after the phase-2 cull)
+     * adds to it. Both use the view-projection the forward passes draw this frame with, jitter
+     * included, so the software and hardware pixels line up exactly.
+     *
+     * @param {number} phase - 1 or 2.
+     * @private
+     */
+    _swRaster(phase) {
+        const cameraComponent = this._cameraComponent;
+        if (!this.swActive || !cameraComponent || !this.renderer) return;
+        const device = this.device;
+        const target = this.drawPass1.renderTarget ?? null;
+        const width = target ? target.width : device.width;
+        const height = target ? target.height : device.height;
+
+        if (phase === 1) {
+            if (!this.visBuffer || this.visWidth !== width || this.visHeight !== height) {
+                // last frame's submission holds its own reference to the old buffer
+                this.visBuffer?.destroy();
+                this.visBuffer = new StorageBuffer(device, Math.max(width * height, 1) * 8, BUFFERUSAGE_COPY_DST);
+                this.visWidth = width;
+                this.visHeight = height;
+            }
+            device.getCommandEncoder().clearBuffer(this.visBuffer.impl.buffer, 0, this.visBuffer.byteSize);
+
+            const camera = cameraComponent.camera;
+            this.renderer.getCameraViewProjection(camera, target, this._swViewProj, this._swProjection);
+            // ndc depth = (m10 z + m14) / (m11 z + m15) for view z; as a function of 1/w (w = m11 z + m15)
+            const m = this._swProjection.data;
+            this._swDepth[0] = m[10] / m[11];
+            this._swDepth[1] = m[14] - m[10] * m[15] / m[11];
+            for (const viewport of this._swViewport) {
+                viewport[0] = width;
+                viewport[1] = height;
+                viewport[2] = target?.flipY ? -1 : 1;
+            }
+            this._swViewport[1][3] = 2;
+            this._swViewport[0][3] = 1;
+
+            // the lit resolves' gate, now that the target is known
+            const stencil = (this.shadeMode === 'stencil' || this.shadeMode === 'auto') && !!(target ?? device.backBuffer)?.stencil;
+            for (const view of this.views) {
+                if (!view.swRaster || !view.swResolveInstances) continue;
+                const info = view._swVisInfo;
+                info[0] = width;
+                info[1] = height;
+                info[2] = view.swWorldBase;
+                info[3] = view.recordCapacity;
+                // the depth parameters, the tint of this world's colour mode, the front-face sign
+                const depth = view._swVisDepth;
+                depth[0] = this._swDepth[0];
+                depth[1] = this._swDepth[1];
+                depth[2] = view.world.colorMode === MESHLET_COLOR_MODE.SWRASTER ? 1 : 0;
+                depth[3] = target?.flipY ? -1 : 1;
+                for (const mi of view.swResolveInstances) {
+                    mi.setParameter('meshletVisBuffer', this.visBuffer);
+                    mi.setParameter('meshletVisInfo', info);
+                    mi.setParameter('meshletVisDepth', depth);
+                    mi.setParameter('meshletVisCounters', view.countersBuffer);
+                }
+                if (view.swLit) view.setSwShade(stencil);
+            }
+        }
+
+        const computes = this._swComputes;
+        computes.length = 0;
+        for (const view of this.views) {
+            if (!view.swRaster || !view.culler) continue;
+            if (phase === 2 && !view.useOcclusion) continue;
+            const drawSlot = view.culler.encodeSwRaster(phase, this.visBuffer, this._swViewProj.data, this._swViewport[phase - 1],
+                this._swDepth, view.swWorldBase, computes);
+            // a phase without software clusters skips its full-screen resolves
+            if (drawSlot >= 0) view.setSwResolveDraw(phase, drawSlot);
+        }
+        if (computes.length) device.computeDispatch(computes, `MeshletSwRaster${phase}`);
     }
 
     /**
@@ -91,24 +300,77 @@ class MeshletGroupCamera {
     gather(directors, cameraComponent) {
         const views = this.views;
         views.length = 0;
+        this._cameraComponent = cameraComponent;
         let useOcclusion = false;
+        let swActive = false;
+        let recordBase = 0;
         for (const director of directors) {
             const view = director.views.get(cameraComponent);
             if (!view) continue;
             views.push(view);
             useOcclusion ||= view.useOcclusion;
+            // each software view's records take the next range of the visibility buffer payload
+            if (view.swRaster) {
+                swActive = true;
+                view.swWorldBase = recordBase;
+                recordBase += view.recordCapacity;
+            }
+        }
+        // MeshletDirector#_swRasterAllowed keeps the views within the payload before their cull
+        // is encoded; only a view created later in the same frame can push the sum over, which
+        // loses this frame's software clusters - the next frame decides on hardware
+        if (recordBase > MESHLET_SW_MAX_RECORDS) {
+            Debug.warnOnce(`MeshletDirectorGroup: ${recordBase} records exceed the visibility buffer payload (${MESHLET_SW_MAX_RECORDS}); software clusters are not drawn this frame.`);
+            swActive = false;
         }
         this.useOcclusion = useOcclusion;
+        this.swActive = swActive;
+        if (!swActive && this.visBuffer) {
+            // back on hardware: the last frame using it has been submitted
+            this.visBuffer.destroy();
+            this.visBuffer = null;
+            this.visWidth = this.visHeight = 0;
+        }
+        const profiler = this.device.gpuProfiler;
+        this.swSplit = swActive && !!profiler?.enabled && !!profiler.passDetail;
 
         const mis1 = this.drawPass1.meshInstances;
         const mis2 = this.drawPass2.meshInstances;
+        const exp1 = this.swSplit ? this.exportPass1.meshInstances : mis1;
+        const exp2 = this.swSplit ? this.exportPass2.meshInstances : mis2;
         mis1.length = 0;
         mis2.length = 0;
+        this.exportPass1.meshInstances.length = 0;
+        this.exportPass2.meshInstances.length = 0;
+        // the software pixels' resolves (or the lit modes' depth exports) first: phase 1's draws
+        // first in its pass, so the hardware clusters early-z against the depth it exports
+        if (swActive) {
+            for (const view of views) {
+                if (!view.swRaster) continue;
+                const first = view.ensureSwResolve();
+                exp1.push(first[0]);
+                if (view.useOcclusion) exp2.push(first[1]);
+            }
+        }
+        for (const view of views) {
+            // a view not shading lit software pixels leaves the stencil alone, as in hardware
+            if (!swActive || !view.swRaster || !view.swLit) view.setBucketStencil(null);
+        }
         for (const view of views) {
             const mis = view.meshInstances;
             for (let i = 0; i < MESHLET_BUCKET_COUNT; i++) mis1.push(mis[i]);
             if (view.useOcclusion) {
                 for (let i = MESHLET_BUCKET_COUNT; i < MESHLET_BUCKET_COUNT * 2; i++) mis2.push(mis[i]);
+            }
+        }
+        // the lit resolves last, shading what the hardware clusters left of the exported pixels
+        if (swActive) {
+            for (const view of views) {
+                if (!view.swRaster) continue;
+                const last = view.swResolveLast;
+                if (!last) continue;
+                mis1.push(last[0]);
+                if (view.useOcclusion) mis2.push(last[1]);
             }
         }
     }
@@ -400,6 +662,47 @@ class MeshletDirectorGroup {
         return this._settings.shadowMatchCameraLod;
     }
 
+    /**
+     * How the hybrid raster mode's lit resolves find the software pixels the hardware clusters
+     * did not cover (experimental, for A/B). 'depth' (the default) re-exports the depth and tests
+     * it EQUAL, and leaves the stencil alone. 'stencil' ('auto' is an alias) gates them by
+     * stencil where the camera's target has a stencil buffer, else by the depth: it takes the
+     * target's stencil over, leaving it zero on every meshlet pixel (see
+     * MeshletView#setSwShade), so a camera whose stencil the application uses must not use it.
+     *
+     * @type {string}
+     * @ignore
+     */
+    swShadeMode = 'depth';
+
+    /**
+     * See {@link MeshletDirector#rasterMode}.
+     *
+     * @type {string}
+     * @ignore
+     */
+    set rasterMode(value) {
+        this._set('rasterMode', value === 'hybrid' ? 'hybrid' : 'hardware');
+    }
+
+    get rasterMode() {
+        return this._settings.rasterMode;
+    }
+
+    /**
+     * See {@link MeshletDirector#swRasterMaxPixels}.
+     *
+     * @type {number}
+     * @ignore
+     */
+    set swRasterMaxPixels(value) {
+        this._set('swRasterMaxPixels', Math.max(0, +value || 0));
+    }
+
+    get swRasterMaxPixels() {
+        return this._settings.swRasterMaxPixels;
+    }
+
     /** @type {boolean} */
     set fastLoad(value) {
         this._set('fastLoad', !!value);
@@ -546,7 +849,15 @@ class MeshletDirectorGroup {
         this.shadowDemand?.casters?.dispatch(this.directors);
         this._cameras.forEach((state, cameraComponent) => {
             state.passesAdded = false;
+            state.shadeMode = this.swShadeMode;
             state.gather(this.directors, cameraComponent);
+            // a CameraFrame caches the pass chain it splices the meshlet passes into
+            if (state.builtKey && state.builtKey !== state.passKey) {
+                state.builtKey = '';
+                cameraComponent.camera?.framePasses?.forEach((pass) => {
+                    if ('layersDirty' in pass) pass.layersDirty = true;
+                });
+            }
             // no world has a view of this camera any more
             if (!state.views.length) {
                 state.destroy();
@@ -594,11 +905,12 @@ class MeshletDirectorGroup {
      *
      * @param {CameraComponent} cameraComponent - The camera being picked through.
      * @param {Map<number, object>} mapping - Picker id -> object map.
+     * @param {RenderTarget|null} [renderTarget] - The pick target.
      * @returns {MeshInstance[]} Instances to draw into the pick buffer.
      */
-    preparePicking(cameraComponent, mapping) {
+    preparePicking(cameraComponent, mapping, renderTarget = null) {
         const mis = [];
-        for (const director of this.directors) mis.push(...director.preparePicking(cameraComponent, mapping));
+        for (const director of this.directors) mis.push(...director.preparePicking(cameraComponent, mapping, renderTarget));
         return mis;
     }
 
@@ -676,21 +988,55 @@ class MeshletDirectorGroup {
         }
         const lightLayer = this._lightLayer();
         const camera = cameraComponent.camera;
-        state.drawPass1.setup(cameraComponent, renderTarget, lightLayer, {
+        const before = [];
+        const middle = [];
+        this._addCameraPasses(state, cameraComponent, renderTarget, lightLayer, {
             clearColor: clears && camera.clearColorBuffer,
             clearDepth: clears && camera.clearDepthBuffer,
             clearStencil: clears && camera.clearStencilBuffer
-        });
-
-        const middle = [];
-        if (state.useOcclusion) {
-            state.drawPass2.setup(cameraComponent, renderTarget, lightLayer);
-            middle.push(state.hzb.mip0Pass, state.hzbMipsPass, state.cullPhase2Pass, state.drawPass2);
-        }
+        }, before, middle);
         if (this.shadowDemand && this.shadowDemand.camera === camera) middle.push(this.shadowDemand);
         // the render-action path is not going to run for this camera
         state.passesAdded = true;
-        return { before: [state.drawPass1], middle };
+        state.builtKey = state.passKey;
+        return { before, middle };
+    }
+
+    /**
+     * Sets up a camera's meshlet passes for this frame's target and collects them in order:
+     * the phase-1 software raster and draw (with the camera clear), and, with occlusion, the
+     * HZB, the phase-2 cull (and software raster) and draw. With split software resolves, each
+     * phase's resolve pass comes first and takes the clear.
+     *
+     * @param {MeshletGroupCamera} state - The camera's state.
+     * @param {CameraComponent} cameraComponent - The camera.
+     * @param {RenderTarget|null} renderTarget - The scene target.
+     * @param {Layer|null} lightLayer - The light layer.
+     * @param {{ clearColor: boolean, clearDepth: boolean, clearStencil: boolean }} clears - The
+     * camera clear, done by the first phase-1 pass.
+     * @param {FramePass[]} before - Receives the passes ahead of the scene's opaque layers.
+     * @param {FramePass[]} middle - Receives the passes between the opaque and transparent halves.
+     * @private
+     */
+    _addCameraPasses(state, cameraComponent, renderTarget, lightLayer, clears, before, middle) {
+        if (state.swActive) before.push(state.swRasterPass1);
+        if (state.swSplit) {
+            state.exportPass1.setup(cameraComponent, renderTarget, lightLayer, clears);
+            state.drawPass1.setup(cameraComponent, renderTarget, lightLayer);
+            before.push(state.exportPass1);
+        } else {
+            state.drawPass1.setup(cameraComponent, renderTarget, lightLayer, clears);
+        }
+        before.push(state.drawPass1);
+        if (state.useOcclusion) {
+            middle.push(state.hzb.mip0Pass, state.hzbMipsPass, state.cullPhase2Pass);
+            if (state.swSplit) {
+                state.exportPass2.setup(cameraComponent, renderTarget, lightLayer);
+                middle.push(state.exportPass2);
+            }
+            state.drawPass2.setup(cameraComponent, renderTarget, lightLayer);
+            middle.push(state.drawPass2);
+        }
     }
 
     /**
@@ -733,12 +1079,15 @@ class MeshletDirectorGroup {
 
         // meshlet P1 draws first and owns the camera clear; the scene passes load on top
         const firstAction = renderActions[startIndex];
-        state.drawPass1.setup(cameraComponent, renderTarget, lightLayer, {
-            clearColor: firstAction.clearColor,
-            clearDepth: firstAction.clearDepth,
-            clearStencil: firstAction.clearStencil
-        });
-        frameGraph.addPass(state.drawPass1);
+        // per-camera scratch: this path runs every frame
+        const { _passesBefore: before, _passesMiddle: middle, _clears: clears } = state;
+        before.length = 0;
+        middle.length = 0;
+        clears.clearColor = firstAction.clearColor;
+        clears.clearDepth = firstAction.clearDepth;
+        clears.clearStencil = firstAction.clearStencil;
+        this._addCameraPasses(state, cameraComponent, renderTarget, lightLayer, clears, before, middle);
+        for (const pass of before) frameGraph.addPass(pass);
 
         // split the block at its first transparent render action
         let splitIndex = endIndex + 1;
@@ -751,13 +1100,7 @@ class MeshletDirectorGroup {
         if (splitIndex > startIndex) {
             renderer.addMainRenderPass(frameGraph, layerComposition, renderTarget, startIndex, splitIndex - 1, true);
         }
-        if (state.useOcclusion) {
-            frameGraph.addPass(state.hzb.mip0Pass);
-            frameGraph.addPass(state.hzbMipsPass);
-            frameGraph.addPass(state.cullPhase2Pass);
-            state.drawPass2.setup(cameraComponent, renderTarget, lightLayer);
-            frameGraph.addPass(state.drawPass2);
-        }
+        for (const pass of middle) frameGraph.addPass(pass);
         if (splitIndex <= endIndex) {
             renderer.addMainRenderPass(frameGraph, layerComposition, renderTarget, splitIndex, endIndex, true);
         }

@@ -328,6 +328,96 @@ export const MESHLET_INDEX_WRITE_RECORDS = 8;
 /** u32 per draw record: [instance, meshlet ref, base index offset, bucket]. @type {number} */
 export const RECORD_U32S = 4;
 
+/**
+ * A drawn index is `(recordIndex << MESHLET_DRAW_VERTEX_BITS) | meshletLocalVertex`, so a view
+ * holds at most {@link MESHLET_MAX_DRAW_RECORDS} records across both occlusion phases and a
+ * meshlet at most {@link MESHLET_MAX_DRAW_VERTICES} vertices.
+ *
+ * @type {number}
+ * @ignore
+ */
+export const MESHLET_DRAW_VERTEX_BITS = 8;
+
+/** @type {number} @ignore */
+export const MESHLET_MAX_DRAW_VERTICES = 1 << MESHLET_DRAW_VERTEX_BITS;
+
+/** @type {number} @ignore */
+export const MESHLET_MAX_DRAW_RECORDS = 2 ** (32 - MESHLET_DRAW_VERTEX_BITS);
+
+// ---------------------------------------------------------------------------
+// Hybrid software rasterization (MeshletDirector#rasterMode 'hybrid')
+// ---------------------------------------------------------------------------
+
+/**
+ * The record's baseIndexOffset when the cull sent the cluster to the software rasterizer: it
+ * has no index range, so the index write skips it (0xFFFFFFFF marks a dropped record).
+ *
+ * @type {number}
+ * @ignore
+ */
+export const MESHLET_SW_RECORD = 0xFFFFFFFE;
+
+/**
+ * Low bits of a visibility buffer payload holding the triangle: the payload is
+ * `(worldBase + record) << MESHLET_SW_TRI_BITS | triangle`, and a meshlet holds at most
+ * 2^MESHLET_GPU_COUNT_BITS - 1 triangles.
+ *
+ * @type {number}
+ * @ignore
+ */
+export const MESHLET_SW_TRI_BITS = 9;
+
+/**
+ * Records a camera's views can address in the visibility buffer payload, across its worlds and
+ * both occlusion phases. A view past it rasterizes in hardware.
+ *
+ * @type {number}
+ * @ignore
+ */
+export const MESHLET_SW_MAX_RECORDS = 2 ** (32 - MESHLET_SW_TRI_BITS);
+
+/**
+ * Words of a view's software work list: the header, then one record index per software
+ * cluster in cull order (phase 1, then phase 2). COUNT is the entries appended, PHASE1 the
+ * count phase 1 ended at (written by the phase-1 dispatch-args pass), TRIANGLES and
+ * HW_TRIANGLES the triangles sent to software and to hardware (only while stats are enabled).
+ *
+ * @ignore
+ */
+export const MESHLET_SW_LIST = {
+    COUNT: 0,
+    PHASE1: 1,
+    TRIANGLES: 2,
+    HW_TRIANGLES: 3,
+    HEADER: 4
+};
+
+/**
+ * Threads per software raster workgroup: one workgroup per software cluster, transforming its
+ * vertices into workgroup memory, then one thread per triangle.
+ *
+ * @type {number}
+ * @ignore
+ */
+export const MESHLET_SW_RASTER_WORKGROUP = 128;
+
+/**
+ * Sub-pixel bits of the software rasterizer's fixed-point vertex positions.
+ *
+ * @type {number}
+ * @ignore
+ */
+export const MESHLET_SW_SUBPIXEL_BITS = 8;
+
+/**
+ * Largest triangle bounding box side, in pixels, the software rasterizer walks; larger ones are
+ * skipped (the cull only sends clusters a few tens of pixels across).
+ *
+ * @type {number}
+ * @ignore
+ */
+export const MESHLET_SW_MAX_TRIANGLE_PIXELS = 256;
+
 /** u32 per DrawIndexedIndirect argument block, as WebGPU defines it. @type {number} */
 export const INDIRECT_DRAW_U32S = 5;
 
@@ -389,12 +479,13 @@ export const MESHLET_BUCKET_MASKED = 2;
  * blocks - index cursors, committed ends, unclamped index demand - then the frame's rendered
  * meshlet count across both phases and peak per-phase record demand, the root admission
  * counters, the visible cell count, the cut queue's cursor and current stage range, the
- * instances root admission skipped as occluded, then the cut budget (CUT_BUDGET), padded to a
- * multiple of 4 words.
+ * instances root admission skipped as occluded, the phase-1 snapshot (record count and
+ * per-bucket committed ends), the hybrid raster's hardware index demand per bucket, the demoted
+ * and dropped record counts, then the cut budget (CUT_BUDGET), padded to a multiple of 4 words.
  *
  * @type {number}
  */
-export const MESHLET_COUNTER_U32S = 40;
+export const MESHLET_COUNTER_U32S = 52;
 
 /**
  * Word offsets into the counter buffer; the three per-bucket blocks are indexed as
@@ -422,7 +513,20 @@ export const MESHLET_COUNTER = {
     CUT_STAGE_END: 27,
     ROOT_OCCLUDED: 28,            // instances hidden behind last frame's depth, not admitted
     CUT_WAITING: 29,              // cut groups that would refine but wait for pages to stream in
-    CUT_QUEUE_REJECTED: 30        // queue entries root admission could not reserve (queue demand past its capacity)
+    CUT_QUEUE_REJECTED: 30,       // queue entries root admission could not reserve (queue demand past its capacity)
+    // Phase 2 appends after phase 1 rather than reusing its records and index ranges, so a record
+    // index (and the indices drawn from it) stays valid for the whole frame: picking redraws both
+    // phases' draws after phase 2. The phase-2 snapshot of the record count and committed ends
+    // marks where phase 2 starts; zero in phase 1 and single-phase views (the counters clear).
+    PHASE1_RECORDS: 31,
+    PHASE1_COMMITTED_BASE: 32,    // per bucket
+    // Hybrid raster views only (see MeshletDirector#rasterMode), zero otherwise. The index demand
+    // of the clusters the cull keeps in hardware, per bucket: the whole cut past the frustum
+    // and backface tests, before occlusion (counted once, by phase 2 or the single phase). The
+    // view sizes its index buffer to it, not to the cut's whole demand (DEMAND_BASE).
+    HW_DEMAND_BASE: 35,
+    SW_DEMOTED: 38,               // hardware-sized clusters sent to software when their index range did not fit
+    DROPPED: 39                   // records drawn by neither rasterizer: no index range, no software fallback
 };
 
 /**
@@ -435,15 +539,16 @@ export const MESHLET_COUNTER = {
  * @ignore
  */
 export const CUT_BUDGET = {
-    INDICES_BASE: 31,     // indices charged per bucket (MESHLET_BUCKET_COUNT words)
-    RECORDS: 34,          // records charged
-    REJECTED_RECORDS: 35, // records of roots and refinements that did not fit (still demand)
-    QUEUE: 36,            // cut queue entries admitted roots have claimed
-    OVERFLOW_BASE: 37     // largest failed index reservation end per bucket, before refunds
+    INDICES_BASE: 40,     // indices charged per bucket (MESHLET_BUCKET_COUNT words)
+    RECORDS: 43,          // records charged
+    REJECTED_RECORDS: 44, // records of roots and refinements that did not fit (still demand)
+    QUEUE: 45,            // cut queue entries admitted roots have claimed
+    OVERFLOW_BASE: 46     // largest failed index reservation end per bucket, before refunds
 };
 
-// The count-only caster chain never emits draw records or indices. Reuse those counters
-// in its private view so the ordinary cull buffer and its readback layout stay unchanged.
+// The count-only caster chain never emits draw records or indices, nor runs the phase-2
+// snapshot. Reuse those counters in its private view so the ordinary cull buffer and its readback
+// layout stay unchanged. The PHASE1_* words are not aliased: they stay zero there.
 export const SHADOW_PROBE_COUNTER = {
     MESHLETS: MESHLET_COUNTER.RECORDS,
     COPIES: MESHLET_COUNTER.CURSOR_BASE,
@@ -461,6 +566,12 @@ export const SHADOW_PROBE_COUNTER = {
  * Four words per tile follow it (copies, triangles, next index, first index of this world).
  * The index cursors are one-based so zero means the tile was rejected.
  *
+ * The hardware raster's limits (MAX_COPIES, MAX_TRIANGLES) size its record and index arenas. The
+ * compute raster (MeshletShadowRaster#rasterMode 'compute') has no index arena: COMPUTE_MAX_COPIES
+ * sizes its records, and COMPUTE_MAX_TRIANGLES, its default triangle budget, only bounds the work
+ * of one batch. It matches MAX_TRIANGLES: a doubled budget fills in fewer frames but made every
+ * fill frame slower (Zorah +0.28 ms median, worst raster frame 1.2 -> 1.8 ms).
+ *
  * @ignore
  */
 export const SHADOW_RASTER = {
@@ -476,6 +587,10 @@ export const SHADOW_RASTER = {
     PAGE_WORDS: 4,
     MAX_COPIES: 1 << 16,
     MAX_TRIANGLES: 1 << 22,
+    COMPUTE_MAX_COPIES: 1 << 18,
+    COMPUTE_MAX_TRIANGLES: 1 << 22,
+    // lanes per (meshlet, page) workgroup of the compute raster
+    COMPUTE_WORKGROUP: 64,
     GRID: 8,
     TILE: 128
 };
@@ -590,6 +705,15 @@ export const OBJECT_FLAG_NO_SHADOW = 1 << 3;
 export const OBJECT_BUCKET_SHIFT = 4;
 
 /**
+ * {@link OBJECT_DATA}.FLAGS word, bit 6: the instance carries a streamed lightmap. The hybrid
+ * raster mode keeps such instances on the hardware rasterizer, as the visibility buffer resolve
+ * has no lightmap path (it would take a ninth storage buffer).
+ *
+ * @type {number}
+ */
+export const OBJECT_FLAG_LIGHTMAPPED = 1 << 6;
+
+/**
  * {@link OBJECT_DATA}.FLAGS word, bit 8: draw this instance in the outline pass. Selection is a
  * per-instance property because one indirect draw covers the whole world - there is no mesh
  * instance to add to an outline layer, and no per-object uniform to set.
@@ -686,7 +810,12 @@ export const MESHLET_COLOR_MODE = {
     LIT: 0,
     MESHLET: 2,
     /** Lit materials, painted with the state of each pixel's base-colour texture sample. */
-    TEXTURES: 3
+    TEXTURES: 3,
+    /**
+     * The MESHLET debug view, with the pixels the software rasterizer drew (see
+     * MeshletDirector#rasterMode) tinted magenta.
+     */
+    SWRASTER: 4
 };
 
 // ---------------------------------------------------------------------------

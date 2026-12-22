@@ -5,7 +5,7 @@ import { Texture } from '../../platform/graphics/texture.js';
 import { SHADOW_PCSS_32F } from '../constants.js';
 import lightingPS from '../shader-lib/wgsl/chunks/lit/frag/lighting/lighting.js';
 import { SHADOW_RASTER as R } from './constants.js';
-import { HEIGHT, WIDTH, publishShadowWGSL, virtualShadowWGSL } from './shaders/meshlet-virtual-shadow-wgsl.js';
+import { HEIGHT, WIDTH, publishShadowScratchWGSL, publishShadowWGSL, virtualShadowWGSL } from './shaders/meshlet-virtual-shadow-wgsl.js';
 
 /**
  * @import { Light } from '../light.js'
@@ -66,15 +66,38 @@ class MeshletVirtualShadow {
             minFilter: FILTER_NEAREST,
             magFilter: FILTER_NEAREST
         });
-        this.shader = new Shader(device, {
-            name: 'MeshletPublishPages', cshader: publishShadowWGSL, shaderLanguage: SHADERLANGUAGE_WGSL
-        });
-        this.compute = new Compute(device, this.shader);
-        this.compute.setParameter('shadowState', raster.state);
-        this.compute.setParameter('shadowDepth', raster.depth);
-        this.compute.setParameter('shadowZ', raster.depthAxis);
-        this.compute.setParameter('virtualOutput', this.atlas);
-        this.chain = [this.compute];
+        this.raster = raster;
+        // One publish compute per raster mode, each reading that rasterizer's scratch.
+        this.publishers = {};
+    }
+
+    /**
+     * How caster depth is rasterized into the pages, see MeshletShadowRaster#rasterMode.
+     *
+     * @type {'hardware'|'compute'}
+     */
+    set rasterMode(value) {
+        this.raster.rasterMode = value;
+    }
+
+    get rasterMode() {
+        return this.raster.rasterMode;
+    }
+
+    _publisher(device, mode) {
+        let compute = this.publishers[mode];
+        if (!compute) {
+            const shader = new Shader(device, {
+                name: 'MeshletPublishPages',
+                cshader: mode === 'compute' ? publishShadowScratchWGSL : publishShadowWGSL,
+                shaderLanguage: SHADERLANGUAGE_WGSL
+            });
+            compute = this.publishers[mode] = new Compute(device, shader);
+            compute.setParameter('shadowState', this.raster.state);
+            compute.setParameter('shadowZ', this.raster.depthAxis);
+            compute.setParameter('virtualOutput', this.atlas);
+        }
+        return compute;
     }
 
     set enabled(value) {
@@ -138,7 +161,7 @@ class MeshletVirtualShadow {
             if (!world.finalized || !world.instanceCount) continue;
             let state = this.worlds.get(director);
             if (!state) {
-                state = { world, materials: world.litMaterials, caster: world.casterVersion, content: world.contentVersion };
+                state = { world, materials: world.shadowReceiverMaterials, caster: world.casterVersion, content: world.contentVersion };
                 this.worlds.set(director, state);
                 for (const material of state.materials) this.bind(material, probe);
                 invalidate = true;
@@ -164,17 +187,27 @@ class MeshletVirtualShadow {
     }
 
     publish(device, batch) {
-        this.compute.setParameter('virtualEpoch', this.settings[2]);
-        this.compute.setParameter('virtualPages[0]', batch.pages);
-        this.compute.setupDispatch(R.TILE / 8, R.TILE / 8, batch.count);
-        device.computeDispatch(this.chain, 'MeshletPublishPages');
+        const raster = this.raster;
+        const compute = this._publisher(device, raster.mode);
+        if (raster.mode === 'compute') {
+            compute.setParameter('shadowScratch', raster.compute.scratch);
+        } else {
+            compute.setParameter('shadowDepth', raster.hardware.depth);
+        }
+        compute.setParameter('virtualEpoch', this.settings[2]);
+        compute.setParameter('virtualPages[0]', batch.pages);
+        compute.setupDispatch(R.TILE / 8, R.TILE / 8, batch.count);
+        device.computeDispatch([compute], 'MeshletPublishPages');
     }
 
     destroy() {
         this.materials.clear();
         this.worlds.clear();
-        this.compute.destroy();
-        this.shader.destroy();
+        for (const compute of Object.values(this.publishers)) {
+            compute.destroy();
+            compute.shader.destroy();
+        }
+        this.publishers = {};
         this.atlas.destroy();
     }
 }

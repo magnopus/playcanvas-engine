@@ -1217,8 +1217,9 @@ class FramePassCameraFrame extends FramePass {
             const clearValue = this._sceneDepthClearValue;
             clearValue.r = 1 / this.cameraComponent.camera.farClip;
             // the meshlet phase-1 pass owns the clear of the scene target when it is present -
-            // it renders before the scene pass, and its depth has to survive into the attachment
-            const firstPass = this.meshletPasses?.before[0] ?? this.scenePass;
+            // it renders before the scene pass, and its depth has to survive into the attachment.
+            // It is the first meshlet render pass: compute passes can precede it.
+            const firstPass = this.meshletPasses?.before.find(pass => 'setClearColor' in pass) ?? this.scenePass;
             firstPass.setClearColor(clearValue, this.sceneDepthSlot);
         }
 

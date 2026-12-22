@@ -18,7 +18,7 @@ import {
 } from '../../platform/graphics/constants.js';
 import { StorageBuffer } from '../../platform/graphics/storage-buffer.js';
 import { ShaderChunks } from '../shader-lib/shader-chunks.js';
-import { OBJECT_BUCKET_SHIFT, OBJECT_FLAG_NO_SHADOW,
+import { OBJECT_BUCKET_SHIFT, OBJECT_FLAG_LIGHTMAPPED, OBJECT_FLAG_NO_SHADOW,
     MATERIAL_RECORD, MATERIAL_RECORD_U32S, MESHLET_BUCKET_COUNT, MESHLET_DATA, MESHLET_DATA_U32S, MESHLET_GPU_U32S,
     MESHLET_MAX_UV_CHANNELS, MESHLET_PAGE_SLOT_SHIFT, MESHLET_REF_PAGE_MESHLETS,
     MESHLET_REF_SLOT_SHIFT,
@@ -27,8 +27,8 @@ import { OBJECT_BUCKET_SHIFT, OBJECT_FLAG_NO_SHADOW,
     OBJECT_FLAG_HIDDEN, OBJECT_FLAG_HOVERED, OBJECT_FLAG_OUTLINED,
     PAGE_FLAG_RECORDS, PAGE_HEADER_BYTES, PAGE_NOT_RESIDENT, PAGE_TABLE, PAGE_TABLE_FIELDS,
     TEXEL_RATE_PER_MIP, MESHLET_COLOR_MODE } from './constants.js';
-import { createMeshletLitMaterial } from './meshlet-lit-material.js';
-import { createMeshletMaterial } from './meshlet-material.js';
+import { createMeshletLitMaterial, createMeshletLitResolveMaterial } from './meshlet-lit-material.js';
+import { createMeshletMaterial, createMeshletVisResolveMaterial } from './meshlet-material.js';
 import { buildMeshletLitChunks } from './shaders/meshlet-lit-chunks-wgsl.js';
 import { MeshletTextures, MESHLET_TEX_FAMILIES } from './textures/meshlet-textures.js';
 
@@ -359,6 +359,30 @@ class MeshletWorld {
     /** @type {Material[]|null} - unlit debug bucket materials, created on first use. */
     _debugMaterials = null;
 
+    /**
+     * The hybrid raster mode's software pixel resolves, phase 1 then phase 2, created on first
+     * use (see {@link swResolveMaterials}).
+     *
+     * @type {Material[]|null}
+     */
+    _swResolveMaterials = null;
+
+    /**
+     * The hybrid raster mode's depth exports for the lit colour modes, phase 1 then phase 2,
+     * created on first use (see {@link swExportMaterials}).
+     *
+     * @type {Material[]|null}
+     */
+    _swExportMaterials = null;
+
+    /**
+     * The lit visibility buffer resolves of the hybrid raster mode, created with the lit bucket
+     * materials (see {@link litResolveMaterials}).
+     *
+     * @type {{ stencil: Material, depth: Material, pick: Material }|null}
+     */
+    _litResolveMaterials = null;
+
     /** @type {number} - the MESHLET_COLOR_MODE in effect (see {@link setColorMode}). */
     _colorMode = 0;
 
@@ -510,8 +534,14 @@ class MeshletWorld {
         // bucket materials are shared across the views' mesh instances - destroy each set once
         this._litMaterials?.forEach(m => m.destroy());
         this._litMaterials = null;
+        this._litResolveList().forEach(m => m.destroy());
+        this._litResolveMaterials = null;
+        this._swExportMaterials?.forEach(m => m.destroy());
+        this._swExportMaterials = null;
         this._debugMaterials?.forEach(m => m.destroy());
         this._debugMaterials = null;
+        this._swResolveMaterials?.forEach(m => m.destroy());
+        this._swResolveMaterials = null;
         this.textures?.destroy();
         this.textures = null;
     }
@@ -1329,6 +1359,7 @@ class MeshletWorld {
         data.set([textureIndex, channel, 1, 0], row + 12);
         const scale = Math.max(Math.abs(lightmap.coordinateScaleBias[0]), Math.abs(lightmap.coordinateScaleBias[1]) * 0.5, 1e-8);
         build.lightmapSlots.push(materialRow, textureIndex, Math.round(TEXEL_RATE_PER_MIP * Math.log2(scale)));
+        this.instanceFlags[instance] |= OBJECT_FLAG_LIGHTMAPPED;
     }
 
     /**
@@ -1477,7 +1508,7 @@ class MeshletWorld {
         const textures = this.textures;
         // per-world chunk set: texture sampling, UV varyings and tangents compile in only when
         // the resources carry them
-        const chunks = buildMeshletLitChunks({
+        const options = {
             materialRows: totals.totalMaterialRows,
             textures: !!textures,
             uvChannels: Math.min(totals.uvChannels, MESHLET_MAX_UV_CHANNELS),
@@ -1487,11 +1518,10 @@ class MeshletWorld {
             forwardBackend: ShaderChunks.get(this.device, 'wgsl').get('litForwardBackendPS'),
             familySizes: textures?.families.map(fam => fam.slotSize),
             familyLevels: textures?.families.map(fam => ({ slotLevels: fam.slotLevels, tailLevels: fam.levels }))
-        });
+        };
+        const chunks = buildMeshletLitChunks(options);
 
-        this._litMaterials = [];
-        for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
-            const material = createMeshletLitMaterial(b, chunks);
+        const setup = (material) => {
             material.occludeSpecular = this._specularOcclusion;
             if (this._texDebug) {
                 material.setDefine('MESHLET_TEX_DEBUG', true);
@@ -1499,15 +1529,27 @@ class MeshletWorld {
             material.update();
             this._bindWorldParams(material);
             this._bindTextureParams(material);
-            this._litMaterials.push(material);
+            return material;
+        };
+        this._litMaterials = [];
+        for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
+            this._litMaterials.push(setup(createMeshletLitMaterial(b, chunks)));
         }
+        // the hybrid raster mode's resolves: compiled only when drawn, so cheap to have; created
+        // here so every place that keeps the lit materials current keeps these too
+        const resolveChunks = buildMeshletLitChunks({ ...options, visResolve: true });
+        this._litResolveMaterials = {
+            stencil: setup(createMeshletLitResolveMaterial(resolveChunks, 'stencil')),
+            depth: setup(createMeshletLitResolveMaterial(resolveChunks, 'depth')),
+            pick: setup(createMeshletLitResolveMaterial(resolveChunks, 'pick'))
+        };
         this._debugMaterials = null;
 
         if (textures) {
             // family arrays are created once the first transcode decides their format - swap the
             // placeholder bindings for the real textures as each family lands
             textures.onFamilyTexturesReady = (family, tail, fine) => {
-                this._litMaterials?.forEach((m) => {
+                this._allLitMaterials().forEach((m) => {
                     m.setParameter(_tailBindName(family), tail);
                     if (fine) m.setParameter(_fineBindName(family), fine);
                 });
@@ -1607,7 +1649,8 @@ class MeshletWorld {
         }
         this.poolSlots = slots;
         this.pagePoolVersion++;
-        for (const material of [...(this._litMaterials ?? []), ...(this._debugMaterials ?? [])]) {
+        for (const material of [...this._allLitMaterials(), ...(this._debugMaterials ?? []), ...(this._swResolveMaterials ?? []),
+            ...(this._swExportMaterials ?? [])]) {
             material.setParameter('pagePool', pool);
             material.setParameter('meshletRecordPool', this.recordBuffer);
         }
@@ -1719,6 +1762,47 @@ class MeshletWorld {
     }
 
     /**
+     * The lit visibility buffer resolves of the hybrid raster mode (see MeshletDirector#rasterMode):
+     * 'stencil' and 'depth' shade a view's software pixels, gated by the stencil or by the
+     * exported depth, and 'pick' draws them into the picker.
+     *
+     * @type {{ stencil: Material, depth: Material, pick: Material }|null}
+     * @ignore
+     */
+    get litResolveMaterials() {
+        return this._litResolveMaterials;
+    }
+
+    /**
+     * Every material that shades this world's surfaces with the lit backend, and so receives
+     * light-dependent shader state (the virtual shadow lookup): the lit bucket materials, then
+     * the lit resolves.
+     *
+     * @type {Material[]}
+     * @ignore
+     */
+    get shadowReceiverMaterials() {
+        return this._allLitMaterials();
+    }
+
+    /**
+     * @returns {Material[]} The lit resolve materials.
+     * @private
+     */
+    _litResolveList() {
+        const r = this._litResolveMaterials;
+        return r ? [r.stencil, r.depth, r.pick] : [];
+    }
+
+    /**
+     * @returns {Material[]} The lit bucket materials, then the lit resolves.
+     * @private
+     */
+    _allLitMaterials() {
+        return [...(this._litMaterials ?? []), ...this._litResolveList()];
+    }
+
+    /**
      * Sets the specular occlusion (SPECOCC_*) of the lit materials, which darkens reflections and
      * specular where the camera's SSAO occludes the ambient light. Call after {@link finalize}, or
      * before it and the bucket materials pick the mode up as they are created.
@@ -1728,7 +1812,7 @@ class MeshletWorld {
     setSpecularOcclusion(mode) {
         if (this._specularOcclusion === mode) return;
         this._specularOcclusion = mode;
-        this._litMaterials?.forEach((m) => {
+        this._allLitMaterials().forEach((m) => {
             /** @type {StandardMaterial} */ (m).occludeSpecular = mode;
             m.update();
         });
@@ -1741,6 +1825,43 @@ class MeshletWorld {
      */
     get specularOcclusion() {
         return this._specularOcclusion;
+    }
+
+    /**
+     * The resolves of the hybrid raster mode's software pixels, for phase 1 and phase 2 (see
+     * createMeshletVisResolveMaterial), created on first use. The per-view records and the
+     * camera's visibility buffer ride on each view's mesh instances.
+     *
+     * @type {Material[]}
+     * @ignore
+     */
+    get swResolveMaterials() {
+        if (!this._swResolveMaterials) {
+            this._swResolveMaterials = [1, 2].map((phase) => {
+                const material = createMeshletVisResolveMaterial(phase);
+                this._bindWorldParams(material);
+                return material;
+            });
+        }
+        return this._swResolveMaterials;
+    }
+
+    /**
+     * The depth exports of the hybrid raster mode's software pixels in the lit colour modes, for
+     * phase 1 and phase 2 (see createMeshletVisResolveMaterial), created on first use.
+     *
+     * @type {Material[]}
+     * @ignore
+     */
+    get swExportMaterials() {
+        if (!this._swExportMaterials) {
+            this._swExportMaterials = [1, 2].map((phase) => {
+                const material = createMeshletVisResolveMaterial(phase, true);
+                this._bindWorldParams(material);
+                return material;
+            });
+        }
+        return this._swExportMaterials;
     }
 
     /**
@@ -1773,7 +1894,7 @@ class MeshletWorld {
         this._colorMode = mode;
         if (this._texDebug !== texDebug) {
             this._texDebug = texDebug;
-            this._litMaterials?.forEach((m) => {
+            this._allLitMaterials().forEach((m) => {
                 m.setDefine('MESHLET_TEX_DEBUG', texDebug);
                 m.update();
             });

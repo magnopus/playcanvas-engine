@@ -1,8 +1,9 @@
 import { Debug } from '../../../core/debug.js';
 import litForwardBackend from '../../shader-lib/wgsl/chunks/lit/frag/pass-forward/litForwardBackend.js';
 import {
-    MATERIAL_FLAG_UNLIT, MATERIAL_SLOT, MATERIAL_SLOT_ABSENT, MATERIAL_TEXTURE_SLOTS, MESHLET_MAX_UV_CHANNELS, MESHLET_TEX_NO_MINLOD,
-    OBJECT_FLAG_HOVERED, OBJECT_FLAG_OUTLINED
+    MATERIAL_FLAG_UNLIT, MATERIAL_SLOT, MATERIAL_SLOT_ABSENT, MATERIAL_TEXTURE_SLOTS, MESHLET_COUNTER, MESHLET_MAX_UV_CHANNELS,
+    MESHLET_SW_TRI_BITS, MESHLET_TEX_NO_MINLOD, OBJECT_FLAG_HAS_COLORS, OBJECT_FLAG_HAS_TANGENTS, OBJECT_FLAG_HOVERED,
+    OBJECT_FLAG_OUTLINED
 } from '../constants.js';
 import {
     meshletDecodeDrawIndexWGSL, meshletDecodeOct16WGSL, meshletDecodeTangentWGSL, meshletFetchVertexWGSL,
@@ -42,6 +43,14 @@ const LIGHTMAP_NON_DIRECTIONAL_SCALE = 0.6;
  * The chunk set is built per world ({@link buildMeshletLitChunks}) - texture sampling, UV
  * varyings and tangent support are compiled in only when the world's resources carry them.
  *
+ * The visibility buffer resolve variant (`visResolve`, see MeshletDirector#rasterMode) shades the
+ * pixels the software rasterizer drew with the same frontend and backend: its vertex stage is a
+ * full-screen triangle, and litEngineMainStartPS decodes the pixel's (record, triangle) from the
+ * camera's visibility buffer, fetches the triangle's three vertices and overwrites the
+ * fragment's private varying copies (and pcPosition / pcFrontFacing) with what the hardware
+ * would have interpolated there - perspective-correct barycentrics, and UV derivatives
+ * computed analytically from them, as a quad of a full-screen pass straddles triangles.
+ *
  * @ignore
  */
 
@@ -58,10 +67,13 @@ const LIGHTMAP_NON_DIRECTIONAL_SCALE = 0.6;
  * @param {number[]} [options.familySizes] - Fine slot-pool base size per family (4 entries).
  * @param {Array<{ slotLevels: number, tailLevels: number }>} [options.familyLevels] - Fine
  * levels above the tail and populated tail levels, per family.
+ * @param {boolean} [options.visResolve] - Build the visibility buffer resolve variant: a
+ * full-screen triangle shading the software-rasterized pixels of one world (no lightmaps - the
+ * hybrid raster keeps lightmapped instances in hardware).
  * @returns {object} The chunk override map for StandardMaterial.getShaderChunks('wgsl').add().
  * @ignore
  */
-function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels = 0, tangents = false, colors = false, lightmaps = false, forwardBackend = litForwardBackend, familySizes = [], familyLevels = [] } = {}) {
+function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels = 0, tangents = false, colors = false, lightmaps = false, forwardBackend = litForwardBackend, familySizes = [], familyLevels = [], visResolve = false } = {}) {
 
     // Share the flat material word with the non-negative receiver error. Reserve the low bits
     // for the row, keeping the full f32 exponent and at least seven mantissa bits. Larger
@@ -80,7 +92,7 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
     const uv0 = uvs.length > 0;
     const tan = tangents && textures;
     const col = colors;
-    const lightmapped = lightmaps && textures && uv0;
+    const lightmapped = !visResolve && lightmaps && textures && uv0;
 
     // ------------------------------------------------------------------ vertex stage
 
@@ -592,6 +604,260 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
         #endif
     ` : null;
 
+    // ------------------------------------------------------------------ visibility buffer resolve
+
+    // The vertex stage is a full-screen triangle: the fragment stage fetches the geometry. Every
+    // varying is still written, as the fragment stage declares them all.
+    const resolveTransformCoreVS = /* wgsl */ `
+        var<private> vertex_position: vec4f;
+        var<private> vertex_normal: vec3f;
+        var<private> dMeshletModelMatrix: mat4x4f;
+
+        fn getModelMatrix() -> mat4x4f {
+            return dMeshletModelMatrix;
+        }
+
+        fn getLocalPosition(vertexPosition: vec3f) -> vec3f {
+            return vertexPosition;
+        }
+    `;
+
+    const resolveTransformVS = /* wgsl */ `
+        fn getPosition() -> vec4f {
+            dModelMatrix = getModelMatrix();
+            dPositionW = vec3f(0.0);
+            let id = pcVertexIndex;
+            return vec4f(f32((id << 1u) & 2u) * 2.0 - 1.0, f32(id & 2u) * 2.0 - 1.0, 0.5, 1.0);
+        }
+
+        fn getWorldPosition() -> vec3f {
+            return dPositionW;
+        }
+    `;
+
+    const resolveMainStartVS = /* wgsl */ `
+        vertex_position = vec4f(0.0, 0.0, 0.0, 1.0);
+        vertex_normal = vec3f(0.0, 0.0, 1.0);
+        dMeshletModelMatrix = mat4x4f(vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 0.0, 1.0, 0.0), vec4f(0.0, 0.0, 0.0, 1.0));
+        dMeshletMatRow = 0u;
+        dMeshletPickId = 0u;
+        #ifdef PCOUTLINE_PASS
+        dMeshletHovered = 0u;
+        #endif
+        ${uvs.map(n => `dMeshletUv${n} = vec2f(0.0);`).join('\n        ')}
+        ${tan ? 'dMeshletTangentW = vec3f(0.0); dMeshletBtSign = 1.0;' : ''}
+        ${col ? 'dMeshletColor = vec4f(1.0);' : ''}
+    `;
+
+    const resolveMainEndVS = /* wgsl */ `
+        output.vMeshletMatRow = dMeshletMatRow;
+        #ifdef MESHLET_VIRTUAL_SHADOW
+            ${packed ? '' : 'output.vMeshletShadowError = 0.0;'}
+        #endif
+        output.vMeshletPickId = dMeshletPickId;
+        #ifdef PCOUTLINE_PASS
+        output.vMeshletHovered = dMeshletHovered;
+        #endif
+        ${uvs.map(n => `output.vMeshletUv${n} = dMeshletUv${n};`).join('\n        ')}
+        ${tan ? 'output.vMeshletTangentW = dMeshletTangentW; output.vMeshletBtSign = dMeshletBtSign;' : ''}
+        ${col ? 'output.vMeshletColor = dMeshletColor;' : ''}
+    `;
+
+    // The page-pool bindings live in the fragment stage here (the processor merges both stages'
+    // declarations into one layout, so the count is that of the forward chunks plus the
+    // visibility buffer and the view's counters).
+    const resolveDeclarationPS = /* wgsl */ `
+        uniform matrix_viewProjection: mat4x4f;
+        uniform pageSizeWords: u32;
+        // visibility buffer width, height, this world's first payload record and record count
+        // (float-encoded, exact below 2^24)
+        uniform meshletVisInfo: vec4f;
+        // x + y / w is the depth of 1/w; w is the front-face sign (-1 on a flipped target)
+        uniform meshletVisDepth: vec4f;
+        // xy: visibility buffer pixels per target pixel; z: the phase whose records this draw
+        // shades (1 or 2), 0 for all of them
+        uniform meshletVisTarget: vec4f;
+        ${meshletRecordPoolWGSL}
+        ${meshletObjectDataWGSL}
+        ${meshletRecordsWGSL('read')}
+        var<storage, read> pagePool : array<u32>;
+        var<storage, read> meshletVisBuffer : array<vec2u>;
+        var<storage, read> meshletVisCounters : array<u32>;
+
+        ${meshletDecodeOct16WGSL}
+        ${tan ? meshletDecodeTangentWGSL : ''}
+        ${meshletPageLayoutWGSL}
+        ${meshletNormalMatrixWGSL}
+
+        fn meshletPageByte(byteIndex : u32) -> u32 {
+            return (pagePool[byteIndex >> 2u] >> ((byteIndex & 3u) * 8u)) & 0xFFu;
+        }
+
+        // the world-space plane of the pixel's triangle, in place of the derivatives of
+        // vPositionW, which straddle triangles in a full-screen pass
+        var<private> dMeshletPlane: vec3f;
+        fn meshletResolvePlane() -> vec3f {
+            return dMeshletPlane;
+        }
+    `;
+
+    // Decodes the pixel, then rebuilds every varying the forward chunks read. Pixels this draw
+    // does not own (empty, another world's records, or the other phase's) are discarded, not
+    // returned from, so the backend's derivative and implicit-LOD sampling stays in uniform
+    // control flow. The discarded lanes run on as helpers with clamped reads.
+    const resolveMainStartPS = /* wgsl */ `
+        let meshletInfo = vec4u(uniform.meshletVisInfo);
+        let meshletP = pcPosition.xy * uniform.meshletVisTarget.xy;
+        let meshletPixel = vec2u(meshletP);
+        var meshletVis = vec2u(0u);
+        if (meshletPixel.x < meshletInfo.x && meshletPixel.y < meshletInfo.y) {
+            meshletVis = meshletVisBuffer[meshletPixel.y * meshletInfo.x + meshletPixel.x];
+        }
+        let meshletId = meshletVis.x >> ${MESHLET_SW_TRI_BITS}u;
+        let meshletRecord = meshletId - meshletInfo.z;
+        var meshletOwned = meshletVis.y != 0u && meshletId >= meshletInfo.z && meshletRecord < meshletInfo.w;
+        // phase 2 appends its records after phase 1's (MESHLET_COUNTER.PHASE1_RECORDS)
+        if (uniform.meshletVisTarget.z > 1.5) {
+            meshletOwned = meshletOwned && meshletRecord >= meshletVisCounters[${MESHLET_COUNTER.PHASE1_RECORDS}u];
+        }
+        if (!meshletOwned) {
+            discard;
+        }
+        let meshletInvW = bitcast<f32>(meshletVis.y);
+
+        // the triangle's corners as the rasterizer took them (mirrored instances rotated)
+        let meshletInstance = records[meshletRecord].instance;
+        let meshletRef = records[meshletRecord].mref;
+        let meshletPrimitive = meshletPrimitiveData(meshletInstance);
+        let meshletObjectFlags = objectData[meshletInstance].flags;
+        let meshletHasTangents = (meshletObjectFlags & ${OBJECT_FLAG_HAS_TANGENTS}u) != 0u;
+        let meshletHasColors = (meshletObjectFlags & ${OBJECT_FLAG_HAS_COLORS}u) != 0u;
+        let meshletLayout = meshletPageLayout(meshletRefSlot(meshletRef) * uniform.pageSizeWords, meshletHasTangents,
+                                              meshletPrimitive.uvFloatsPerVertex, meshletHasColors);
+        let meshletModel = meshletInstanceMatrix(meshletInstance);
+        let meshletMirrored = dot(cross(meshletModel[0].xyz, meshletModel[1].xyz), meshletModel[2].xyz) < 0.0;
+        let meshletCorner = meshletLayout.triangleByteBase + meshletTriangleOffset(meshletRef) + (meshletVis.x & ${(1 << MESHLET_SW_TRI_BITS) - 1}u) * 3u;
+        var meshletCorners = vec3u(meshletPageByte(meshletCorner), meshletPageByte(meshletCorner + select(1u, 2u, meshletMirrored)),
+                                   meshletPageByte(meshletCorner + select(2u, 1u, meshletMirrored)));
+
+        // the corners' page vertices, world positions, 1/w and screen positions (pixels, y down)
+        var meshletVerts = vec3u(0u);
+        var meshletPosW: array<vec3f, 3>;
+        var meshletW = vec3f(0.0);
+        var meshletScreen: array<vec2f, 3>;
+        let meshletSize = vec2f(meshletInfo.xy);
+        for (var i = 0u; i < 3u; i++) {
+            var vertex = meshletVerticesOffset(meshletRef) + meshletCorners[i];
+            if (!meshletLayout.compact) {
+                vertex = pagePool[meshletLayout.meshletVertexBase + vertex];
+            }
+            meshletVerts[i] = vertex;
+            let world = meshletModel * vec4f(meshletPagePosition(meshletLayout, vertex, meshletPrimitive.gridOrigin, meshletPrimitive.gridStep), 1.0);
+            meshletPosW[i] = world.xyz;
+            let clip = uniform.matrix_viewProjection * world;
+            meshletW[i] = 1.0 / clip.w;
+            meshletScreen[i] = vec2f(clip.x * meshletW[i] * 0.5 + 0.5, 0.5 - clip.y * meshletW[i] * 0.5) * meshletSize;
+        }
+
+        // Screen-linear barycentrics of the pixel centre and their steps per pixel, then the
+        // perspective-correct ones at the pixel and at its right and lower neighbours: the
+        // differences are what dpdx / dpdy of an interpolated attribute return (the
+        // visibility-buffer formulation of Bevy's compute_partial_derivatives).
+        let meshletD1 = meshletScreen[1] - meshletScreen[0];
+        let meshletD2 = meshletScreen[2] - meshletScreen[0];
+        let meshletArea = meshletD1.x * meshletD2.y - meshletD1.y * meshletD2.x;
+        let meshletInvArea = 1.0 / meshletArea;
+        let meshletRel = meshletP - meshletScreen[0];
+        let meshletL1 = (meshletRel.x * meshletD2.y - meshletRel.y * meshletD2.x) * meshletInvArea;
+        let meshletL2 = (meshletD1.x * meshletRel.y - meshletD1.y * meshletRel.x) * meshletInvArea;
+        let meshletQ = vec3f(1.0 - meshletL1 - meshletL2, meshletL1, meshletL2) * meshletW;
+        let meshletQx = meshletQ + vec3f(meshletD1.y - meshletD2.y, meshletD2.y, -meshletD1.y) * meshletInvArea * meshletW;
+        let meshletQy = meshletQ + vec3f(meshletD2.x - meshletD1.x, -meshletD2.x, meshletD1.x) * meshletInvArea * meshletW;
+        var meshletB = meshletQ / dot(meshletQ, vec3f(1.0));
+        var meshletBdx = meshletQx / dot(meshletQx, vec3f(1.0)) - meshletB;
+        var meshletBdy = meshletQy / dot(meshletQy, vec3f(1.0)) - meshletB;
+
+        vPositionW = meshletPosW[0] * meshletB.x + meshletPosW[1] * meshletB.y + meshletPosW[2] * meshletB.z;
+        dMeshletPlane = cross(meshletPosW[1] - meshletPosW[0], meshletPosW[2] - meshletPosW[0]);
+        // the depth the rasterizer resolved, and the 1/w the hardware hands the fragment
+        pcPosition = vec4f(pcPosition.xy, fma(uniform.meshletVisDepth.y, meshletInvW, uniform.meshletVisDepth.x), meshletInvW);
+        // y down: the front face (counter-clockwise in NDC) has a negative area, as in the rasterizer
+        pcFrontFacing = (meshletArea < 0.0) == (uniform.meshletVisDepth.w > 0.0);
+
+        #ifdef VARYING_VNORMALW
+        {
+            let normalMatrix = meshletNormalMatrix(meshletModel);
+            var normal = vec3f(0.0);
+            for (var i = 0u; i < 3u; i++) {
+                normal += normalize(normalMatrix * meshletDecodeOct16(pagePool[meshletLayout.normalBase + meshletVerts[i]])) * meshletB[i];
+            }
+            vNormalW = normal;
+        }
+        #endif
+
+        #ifdef VARYING_VLINEARDEPTH
+        vLinearDepth = 1.0 / dot(meshletQ, vec3f(1.0));
+        #endif
+
+        vMeshletMatRow = meshletPrimitive.material;
+        #ifdef MESHLET_VIRTUAL_SHADOW
+        {
+            let meshletError = meshletClusterError(meshletRef) * objectData[meshletInstance].maxScale;
+            ${packed ? /* wgsl */ `
+            vMeshletMatRow = vMeshletMatRow | ((bitcast<u32>(meshletError) + ${rowMask}u) & ~${rowMask}u);` : 'vMeshletShadowError = meshletError;'}
+        }
+        #endif
+        vMeshletPickId = meshletPrimitive.pickIdBase + meshletInstance;
+
+        ${uvs.map(n => /* wgsl */ `
+        {
+            // channel ${n}, present when the page carries it
+            var cornerUv0 = vec2f(0.0);
+            var cornerUv1 = vec2f(0.0);
+            var cornerUv2 = vec2f(0.0);
+            if (meshletPrimitive.uvFloatsPerVertex >= ${2 * (n + 1)}u) {
+                let pageSlot = meshletRefPageIndex(meshletRef);
+                cornerUv0 = meshletPageUv(meshletLayout, meshletVerts.x, pageSlot, ${n}u);
+                cornerUv1 = meshletPageUv(meshletLayout, meshletVerts.y, pageSlot, ${n}u);
+                cornerUv2 = meshletPageUv(meshletLayout, meshletVerts.z, pageSlot, ${n}u);
+            }
+            vMeshletUv${n} = cornerUv0 * meshletB.x + cornerUv1 * meshletB.y + cornerUv2 * meshletB.z;
+            dMeshletUv${n}Dx = cornerUv0 * meshletBdx.x + cornerUv1 * meshletBdx.y + cornerUv2 * meshletBdx.z;
+            dMeshletUv${n}Dy = cornerUv0 * meshletBdy.x + cornerUv1 * meshletBdy.y + cornerUv2 * meshletBdy.z;
+        }`).join('')}
+        ${tan ? /* wgsl */ `
+        // as the vertex stage: zero without baked tangents, the sign flat from the first corner
+        vMeshletTangentW = vec3f(0.0);
+        vMeshletBtSign = 1.0;
+        if (meshletHasTangents) {
+            var tangentW = vec3f(0.0);
+            for (var i = 0u; i < 3u; i++) {
+                let tangent = meshletDecodeTangent(pagePool[meshletLayout.tangentBase + meshletVerts[i]]);
+                tangentW += normalize((meshletModel * vec4f(tangent.xyz, 0.0)).xyz) * meshletB[i];
+                if (i == 0u) {
+                    vMeshletBtSign = tangent.w * select(1.0, -1.0, meshletMirrored);
+                }
+            }
+            vMeshletTangentW = tangentW;
+        }` : ''}
+        ${col ? /* wgsl */ `
+        vMeshletColor = vec4f(1.0);
+        if (meshletHasColors) {
+            vMeshletColor = meshletPageColor(meshletLayout, meshletVerts.x) * meshletB.x +
+                            meshletPageColor(meshletLayout, meshletVerts.y) * meshletB.y +
+                            meshletPageColor(meshletLayout, meshletVerts.z) * meshletB.z;
+        }` : ''}
+    `;
+
+    // Without a stencil buffer to gate it, the resolve exports the exact depth the export pass
+    // wrote and tests it EQUAL, so only the software pixels nothing nearer covered shade. The
+    // picker's resolve composites with the hardware draws by depth the same way.
+    const resolveMainEndPS = /* wgsl */ `
+        #ifdef MESHLET_VIS_FRAG_DEPTH
+        output.fragDepth = fma(uniform.meshletVisDepth.y, meshletInvW, uniform.meshletVisDepth.x);
+        #endif
+    `;
+
     const chunks = {
         outlineOutputPS,
         transformCoreVS,
@@ -611,6 +877,16 @@ function buildMeshletLitChunks({ materialRows = 0, textures = false, uvChannels 
     };
     if (litEngineMainStartPS) {
         chunks.litEngineMainStartPS = litEngineMainStartPS;
+    }
+    if (visResolve) {
+        chunks.transformCoreVS = resolveTransformCoreVS;
+        chunks.transformVS = resolveTransformVS;
+        chunks.litEngineCodeVS = '';
+        chunks.litEngineMainStartVS = resolveMainStartVS;
+        chunks.litEngineMainEndVS = resolveMainEndVS;
+        chunks.litEngineDeclarationPS = litEngineDeclarationPS + resolveDeclarationPS;
+        chunks.litEngineMainStartPS = resolveMainStartPS;
+        chunks.litEngineMainEndPS = resolveMainEndPS;
     }
     if (outputPS) {
         chunks.outputPS = outputPS;

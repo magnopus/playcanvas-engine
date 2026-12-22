@@ -19,7 +19,8 @@ import { ShaderUtils } from '../shader-lib/shader-utils.js';
 import { MESHLET_COUNTER_U32S, MESHLET_STRIDED_GROUPS, RECORD_U32S, SHADOW_RASTER as R } from './constants.js';
 import { MAX_SHADOW_REFRESHES } from './shaders/meshlet-shadow-probe-wgsl.js';
 import {
-    shadowAdmitWGSL, shadowCheckWGSL, shadowDepthPS, shadowDepthVS, shadowDrawArgsWGSL, shadowEmitWGSL
+    SHADOW_PAGE_TEXELS, shadowAdmitWGSL, shadowCheckScratchWGSL, shadowCheckWGSL, shadowComputeArgsWGSL,
+    shadowComputeRasterWGSL, shadowDepthPS, shadowDepthVS, shadowDrawArgsWGSL, shadowEmitWGSL, shadowScratchClearWGSL
 } from './shaders/meshlet-shadow-raster-wgsl.js';
 
 /**
@@ -29,29 +30,32 @@ import {
 const SIDE = R.GRID * R.TILE;
 const primitive = { type: PRIMITIVE_TRIANGLES, base: 0, count: 0, indexed: true };
 
+const makeShader = (device, name, cshader) => new Shader(device, { name, cshader, shaderLanguage: SHADERLANGUAGE_WGSL });
+
 /**
- * Bounded depth rasterisation. A single scratch atlas and output arena serve every world.
- * Each world's draw consumes its packed records before the next world overwrites them.
+ * The hardware raster: a 1024² depth scratch atlas, an index arena the probe view's index writer
+ * expands the records into, and one indexed indirect draw per scheduled page through a 128²
+ * viewport and scissor.
  *
  * @ignore
  */
-class MeshletShadowRaster extends RenderPass {
-    depthAxis = new Float32Array(4);
-
-    // Signed near corner of the caster bounds and light-space depth span for PCSS.
-    casterBounds = new Float32Array(4);
-
+class MeshletShadowRasterPass extends RenderPass {
     dynamic = new DynamicBindGroup();
-
-    entries = new Map();
-
-    active = [];
 
     firstSlot = 0;
 
-    constructor(device) {
+    entry = null;
+
+    batch = null;
+
+    probe = null;
+
+    owner;
+
+    constructor(device, owner) {
         super(device);
         this.name = 'MeshletPageRaster';
+        this.owner = owner;
         this.depth = new Texture(device, {
             name: 'MeshletShadowScratch', width: SIDE, height: SIDE, format: PIXELFORMAT_DEPTH, mipmaps: false
         });
@@ -64,25 +68,299 @@ class MeshletShadowRaster extends RenderPass {
         this.shader = ShaderUtils.processShader(shader, new ShaderProcessorOptions());
         this.uniforms = new UniformBuffer(device, this.shader.meshUniformBufferFormat, false);
         this.commands = new DrawCommands(device, 4);
+        this.indices = new IndexBuffer(device, INDEXFORMAT_UINT32, R.MAX_TRIANGLES * 3, BUFFER_STATIC, undefined, { storage: true, gpuOnly: true });
+        this.check = new Compute(device, makeShader(device, 'MeshletPageCheck', shadowCheckWGSL));
+        this.check.setParameter('shadowDepth', this.depth);
+        this.check.setParameter('shadowState', owner.state);
+        this.check.setupDispatch(SIDE / 64, SIDE / 64);
+        this.validation = [this.check];
+    }
+
+    destroy() {
+        this.check.destroy();
+        this.check.shader?.destroy();
+        this.commands.destroy();
+        this.uniforms.destroy();
+        this.indices.destroy();
+        this.target.destroy();
+        this.depth.destroy();
+        super.destroy();
+    }
+
+    // Per world: expand the records into indices, then draw each page.
+    drawWorld(entry, index) {
+        const { device, owner } = this;
+        let hw = entry.hardware;
+        if (!hw) {
+            const args = new Compute(device, owner.argsShader);
+            args.setParameter('shadowState', owner.state);
+            args.setupDispatch(1);
+            const bindGroup = new BindGroup(device, this.shader.meshBindGroupFormat);
+            hw = entry.hardware = { args, bindGroup, emission: [entry.emit, args], expansion: [entry.view.culler.indexWrite] };
+        }
+        const { world } = entry;
+        const write = entry.view.culler.indexWrite;
+        write.setParameter('counters', owner.counters);
+        write.setParameter('records', owner.records);
+        write.setParameter('drawIndices', this.indices);
+        write.setParameter('recordCapacity', R.MAX_COPIES);
+        write.setupDispatch(MESHLET_STRIDED_GROUPS);
+        hw.bindGroup.setStorageBuffer('records', owner.records);
+        hw.bindGroup.setStorageBuffer('objectData', world.objectDataBuffer);
+        hw.bindGroup.setStorageBuffer('meshletRecordPool', world.recordBuffer);
+        hw.bindGroup.setStorageBuffer('pagePool', world.pagePool);
+
+        const batch = this.batch;
+        this.entry = entry;
+        this.firstSlot = device.getIndirectDrawSlot(batch.count);
+        hw.args.setParameter('firstSlot', this.firstSlot);
+        hw.args.setParameter('shadowCount', batch.count);
+        hw.args.setParameter('indirectDraw', device.indirectDrawBuffer);
+        device.computeDispatch(hw.emission, 'MeshletPageEmit');
+        device.computeDispatch(hw.expansion, 'MeshletPageIndices');
+        this.setClearDepth(index === 0 ? 1 : undefined);
+        this.render();
+    }
+
+    execute() {
+        const { entry, uniforms, batch, probe, owner } = this;
+        const device = /** @type {WebgpuGraphicsDevice} */ (this.device);
+        const { world } = entry;
+        const bindGroup = entry.hardware.bindGroup;
+        device.setDrawStates(undefined, DepthState.DEFAULT);
+        device.setShader(this.shader);
+        device.setBindGroup(BINDGROUP_VIEW, device.emptyBindGroup);
+        device.setBindGroup(BINDGROUP_MATERIAL, device.emptyBindGroup);
+        bindGroup.commit();
+        device.setBindGroup(BINDGROUP_MESH, bindGroup);
+        uniforms.startUpdate(this.dynamic);
+        uniforms.set('recordSlotWords', world.recordSlotWords);
+        uniforms.set('recordBaseWords', world.recordBaseWords);
+        uniforms.set('pageSizeWords', world.pageSizeBytes / 4);
+        uniforms.set('shadowTiles[0]', batch.tiles);
+        uniforms.set('shadowRight', probe.right);
+        uniforms.set('shadowUp', probe.up);
+        uniforms.set('shadowZ', owner.depthAxis);
+        uniforms.endUpdate();
+        device.setBindGroup(BINDGROUP_MESH_UB, this.dynamic.bindGroup, this.dynamic.offsets);
+        for (let i = 0; i < batch.count; i++) {
+            const x = (i % R.GRID) * R.TILE;
+            const y = Math.floor(i / R.GRID) * R.TILE;
+            device.setViewport(x, y, R.TILE, R.TILE);
+            device.setScissor(x, y, R.TILE, R.TILE);
+            this.commands.slotIndex = this.firstSlot + i;
+            device.draw(primitive, this.indices, 1, this.commands);
+        }
+    }
+}
+
+/**
+ * The compute raster: a u32 depth scratch of one 128² block per scheduled page, cleared for the
+ * batch's pages only, and one workgroup per (meshlet, page) record rasterizing straight into it
+ * (see shadowComputeRasterWGSL). No index arena: its record arena is larger
+ * (SHADOW_RASTER.COMPUTE_MAX_COPIES) and its triangle limit only bounds a batch's work.
+ *
+ * @ignore
+ */
+class MeshletShadowRasterCompute {
+    constructor(device, owner) {
+        this.device = device;
+        this.owner = owner;
+        this.scratch = new StorageBuffer(device, MAX_SHADOW_REFRESHES * SHADOW_PAGE_TEXELS * 4);
+        this.argsShader = makeShader(device, 'MeshletPageRasterArgs', shadowComputeArgsWGSL);
+        this.rasterShader = makeShader(device, 'MeshletPageRaster', shadowComputeRasterWGSL);
+        this.clear = new Compute(device, makeShader(device, 'MeshletPageClear', shadowScratchClearWGSL));
+        this.clear.setParameter('shadowScratch', this.scratch);
+        this.check = new Compute(device, makeShader(device, 'MeshletPageCheck', shadowCheckScratchWGSL));
+        this.check.setParameter('shadowScratch', this.scratch);
+        this.check.setParameter('shadowState', owner.state);
+        this.check.setupDispatch(SIDE / 64, SIDE / 64);
+        this.clearing = [this.clear];
+        this.validation = [this.check];
+    }
+
+    destroy() {
+        for (const compute of [this.clear, this.check]) {
+            compute.destroy();
+            compute.shader?.destroy();
+        }
+        this.argsShader.destroy();
+        this.rasterShader.destroy();
+        this.scratch.destroy();
+    }
+
+    // Before the first world: clear the scheduled pages.
+    begin(batch) {
+        this.clear.setParameter('shadowCount', batch.count);
+        this.clear.setupDispatch(SHADOW_PAGE_TEXELS / 256, batch.count);
+        this.check.setParameter('shadowCount', batch.count);
+        this.device.computeDispatch(this.clearing, 'MeshletPageClear');
+    }
+
+    drawWorld(entry, batch, probe) {
+        this.device.computeDispatch(entry.emission, 'MeshletPageEmit');
+        this.rasterize(entry, batch, probe);
+    }
+
+    // Rasterizes the records the world's emit pass wrote.
+    rasterize(entry, batch, probe) {
+        const { device, owner } = this;
+        let cs = entry.compute;
+        if (!cs) {
+            const args = new Compute(device, this.argsShader);
+            args.setupDispatch(1);
+            const raster = new Compute(device, this.rasterShader);
+            cs = entry.compute = { args, raster, rasterization: [args, raster] };
+        }
+        const { world } = entry;
+        const { args, raster } = cs;
+        const slot = device.getIndirectDispatchSlot();
+        args.setParameter('dispatchSlot', slot);
+        args.setParameter('copyLimit', R.COMPUTE_MAX_COPIES);
+        args.setParameter('counters', owner.counters);
+        args.setParameter('indirectDispatch', device.indirectDispatchBuffer);
+        raster.setParameter('copyLimit', R.COMPUTE_MAX_COPIES);
+        raster.setParameter('counters', owner.counters);
+        raster.setParameter('records', owner.records);
+        raster.setParameter('shadowScratch', this.scratch);
+        raster.setParameter('objectData', world.objectDataBuffer);
+        raster.setParameter('meshletRecordPool', world.recordBuffer);
+        raster.setParameter('pagePool', world.pagePool);
+        raster.setParameter('recordSlotWords', world.recordSlotWords);
+        raster.setParameter('recordBaseWords', world.recordBaseWords);
+        raster.setParameter('pageSizeWords', world.pageSizeBytes / 4);
+        raster.setParameter('shadowTiles[0]', batch.tiles);
+        raster.setParameter('shadowRight', probe.right);
+        raster.setParameter('shadowUp', probe.up);
+        raster.setParameter('shadowZ', owner.depthAxis);
+        raster.setupIndirectDispatch(slot);
+        device.computeDispatch(cs.rasterization, 'MeshletPageRaster');
+    }
+}
+
+/**
+ * Bounded depth rasterisation. A single scratch and output arena serve every world. Each world's
+ * draw consumes its packed records before the next world overwrites them.
+ *
+ * Two interchangeable rasterizers fill the scratch, see {@link rasterMode}. Both read the same
+ * admission, emitted records, depth axis and tiles; the publish and validation passes read the
+ * scratch of the one that ran ({@link mode}).
+ *
+ * @ignore
+ */
+class MeshletShadowRaster {
+    depthAxis = new Float32Array(4);
+
+    // Signed near corner of the caster bounds and light-space depth span for PCSS.
+    casterBounds = new Float32Array(4);
+
+    entries = new Map();
+
+    active = [];
+
+    /** @type {MeshletShadowRasterPass|null} */
+    hardware = null;
+
+    /** @type {MeshletShadowRasterCompute|null} */
+    compute = null;
+
+    /** @type {StorageBuffer|null} */
+    records = null;
+
+    /**
+     * The rasterizer the current batch uses, from {@link rasterMode} at its start.
+     *
+     * @type {'hardware'|'compute'}
+     */
+    mode = 'compute';
+
+    _rasterMode = 'compute';
+
+    /**
+     * The compute raster's triangle budget per batch: the pages of a batch are admitted, in
+     * receiver order, while their triangles fit (the rest retry later). It needs no index arena,
+     * so it only bounds the work, and with it the worst frame, of a cold fill: raising it fills in
+     * fewer frames, each slower. Defaults to SHADOW_RASTER.COMPUTE_MAX_TRIANGLES, the hardware
+     * raster's per-batch budget (its arena's MAX_TRIANGLES).
+     *
+     * @type {number}
+     */
+    computeTriangleLimit = R.COMPUTE_MAX_TRIANGLES;
+
+    /**
+     * @param {WebgpuGraphicsDevice} device - WebGPU device.
+     * @param {'hardware'|'compute'} [rasterMode] - See {@link rasterMode}.
+     */
+    constructor(device, rasterMode = 'compute') {
+        this.device = device;
         const stateWords = R.HEADER_WORDS + MAX_SHADOW_REFRESHES * R.PAGE_WORDS;
         this.state = new StorageBuffer(device, stateWords * 4, BUFFERUSAGE_COPY_DST | BUFFERUSAGE_COPY_SRC);
-        this.records = new StorageBuffer(device, R.MAX_COPIES * RECORD_U32S * 4, BUFFERUSAGE_COPY_DST);
-        this.indices = new IndexBuffer(device, INDEXFORMAT_UINT32, R.MAX_TRIANGLES * 3, BUFFER_STATIC, undefined, { storage: true, gpuOnly: true });
         this.counters = new StorageBuffer(device, MESHLET_COUNTER_U32S * 4, BUFFERUSAGE_COPY_DST);
-        const make = (name, cshader) => new Shader(device, { name, cshader, shaderLanguage: SHADERLANGUAGE_WGSL });
-        this.emitShader = make('MeshletPageEmit', shadowEmitWGSL);
-        this.argsShader = make('MeshletPageArgs', shadowDrawArgsWGSL);
-        this.admit = new Compute(device, make('MeshletPageAdmit', shadowAdmitWGSL));
-        this.admit.setParameter('triangleLimit', R.MAX_TRIANGLES);
-        this.admit.setParameter('copyLimit', R.MAX_COPIES);
+        this.emitShader = makeShader(device, 'MeshletPageEmit', shadowEmitWGSL);
+        this.argsShader = makeShader(device, 'MeshletPageArgs', shadowDrawArgsWGSL);
+        this.admit = new Compute(device, makeShader(device, 'MeshletPageAdmit', shadowAdmitWGSL));
         this.admit.setParameter('shadowState', this.state);
         this.admit.setupDispatch(1);
-        this.check = new Compute(device, make('MeshletPageCheck', shadowCheckWGSL));
-        this.check.setParameter('shadowDepth', this.depth);
-        this.check.setParameter('shadowState', this.state);
-        this.check.setupDispatch(SIDE / 64, SIDE / 64);
         this.admission = [this.admit];
-        this.validation = [this.check];
+        this.rasterMode = rasterMode;
+        this._applyMode();
+    }
+
+    /**
+     * How caster depth is rasterized into the page scratch. 'hardware' expands each world's
+     * records into an index arena and draws every scheduled page through its own viewport into a
+     * depth texture, within SHADOW_RASTER.MAX_COPIES records and MAX_TRIANGLES triangles a batch.
+     * 'compute' rasterizes the records in a compute pass into a u32 scratch with atomicMin, with
+     * no index arena, more records (COMPUTE_MAX_COPIES) and an adjustable triangle budget
+     * ({@link computeTriangleLimit}). Both draw
+     * two-sided with the same depth offset and sample positions; the published pages match up to
+     * rasterization ties. A change applies from the next batch and frees the other's resources.
+     * Defaults to 'compute'.
+     *
+     * @type {'hardware'|'compute'}
+     */
+    set rasterMode(value) {
+        this._rasterMode = value === 'hardware' ? 'hardware' : 'compute';
+    }
+
+    get rasterMode() {
+        return this._rasterMode;
+    }
+
+    _applyMode() {
+        const mode = this._rasterMode;
+        const { device } = this;
+        this.mode = mode;
+        const copies = mode === 'compute' ? R.COMPUTE_MAX_COPIES : R.MAX_COPIES;
+        if (this.records?.byteSize !== copies * RECORD_U32S * 4) {
+            this.records?.destroy();
+            this.records = new StorageBuffer(device, copies * RECORD_U32S * 4, BUFFERUSAGE_COPY_DST);
+        }
+        if (mode === 'compute') {
+            this.hardware?.destroy();
+            this.hardware = null;
+            this.compute ??= new MeshletShadowRasterCompute(device, this);
+        } else {
+            this.compute?.destroy();
+            this.compute = null;
+            this.hardware ??= new MeshletShadowRasterPass(device, this);
+        }
+        for (const entry of this.entries.values()) this._releaseMode(entry);
+        this.admit.setParameter('copyLimit', copies);
+    }
+
+    // Frees an entry's computes of the rasterizer that is not active.
+    _releaseMode(entry) {
+        if (this.mode !== 'hardware') {
+            entry.hardware?.args.destroy();
+            entry.hardware?.bindGroup.destroy();
+            entry.hardware = null;
+        }
+        if (this.mode !== 'compute') {
+            entry.compute?.args.destroy();
+            entry.compute?.raster.destroy();
+            entry.compute = null;
+        }
     }
 
     release(view) {
@@ -90,35 +368,34 @@ class MeshletShadowRaster extends RenderPass {
         if (!entry) return;
         entry.masks.destroy();
         entry.emit.destroy();
-        entry.args.destroy();
-        entry.bindGroup.destroy();
+        entry.hardware?.args.destroy();
+        entry.hardware?.bindGroup.destroy();
+        entry.compute?.args.destroy();
+        entry.compute?.raster.destroy();
         this.entries.delete(view);
+        // The hardware pass keeps its last world until the next batch draws.
+        if (this.hardware?.entry === entry) this.hardware.entry = null;
         // An idle probe can outlive a removed world.
         this.active.length = 0;
-        this.entry = null;
     }
 
     destroy() {
         for (const view of this.entries.keys()) this.release(view);
         this.active.length = 0;
+        this.hardware?.destroy();
+        this.compute?.destroy();
         this.admit.destroy();
-        this.check.destroy();
         this.admit.shader?.destroy();
-        this.check.shader?.destroy();
         this.emitShader.destroy();
         this.argsShader.destroy();
-        this.commands.destroy();
-        this.uniforms.destroy();
-        this.indices.destroy();
-        this.records.destroy();
+        this.records?.destroy();
         this.counters.destroy();
         this.state.destroy();
-        this.target.destroy();
-        this.depth.destroy();
-        super.destroy();
     }
 
     begin() {
+        if (this.mode !== this._rasterMode) this._applyMode();
+        this.admit.setParameter('triangleLimit', this.mode === 'compute' ? Math.max(1, Math.min(Math.floor(this.computeTriangleLimit), 0x55555555)) : R.MAX_TRIANGLES);
         this.active.length = 0;
         this.state.clear();
     }
@@ -139,26 +416,12 @@ class MeshletShadowRaster extends RenderPass {
             emit.setParameter('recordSlotWords', world.recordSlotWords);
             emit.setParameter('recordBaseWords', world.recordBaseWords);
             emit.setParameter('counters', this.counters);
-            emit.setParameter('records', this.records);
             emit.setupDispatch(MESHLET_STRIDED_GROUPS);
-            const args = new Compute(device, this.argsShader);
-            args.setParameter('shadowState', this.state);
-            args.setupDispatch(1);
-            const write = culler.indexWrite;
-            write.setParameter('counters', this.counters);
-            write.setParameter('records', this.records);
-            write.setParameter('drawIndices', this.indices);
-            write.setParameter('recordCapacity', R.MAX_COPIES);
-            write.setupDispatch(MESHLET_STRIDED_GROUPS);
-            const bindGroup = new BindGroup(device, this.shader.meshBindGroupFormat);
-            bindGroup.setStorageBuffer('records', this.records);
-            bindGroup.setStorageBuffer('objectData', world.objectDataBuffer);
-            entry = { world, masks, emit, args, bindGroup, emission: [emit, args], expansion: [write] };
+            entry = { view, world, masks, emit, emission: [emit], hardware: null, compute: null };
             this.entries.set(view, entry);
         }
         entry.emit.setParameter('meshletRecordPool', world.recordBuffer);
-        entry.bindGroup.setStorageBuffer('meshletRecordPool', world.recordBuffer);
-        entry.bindGroup.setStorageBuffer('pagePool', world.pagePool);
+        entry.emit.setParameter('records', this.records);
         this.active.push(entry);
     }
 
@@ -192,54 +455,25 @@ class MeshletShadowRaster extends RenderPass {
         this.depthAxis[1] = d.y * scale;
         this.depthAxis[2] = d.z * scale;
         this.depthAxis[3] = -near * scale;
-        this.probe = probe;
-        this.batch = batch;
-        for (let i = 0; i < active.length; i++) {
-            const entry = active[i];
-            this.entry = entry;
-            this.firstSlot = device.getIndirectDrawSlot(batch.count);
-            entry.args.setParameter('firstSlot', this.firstSlot);
-            entry.args.setParameter('shadowCount', batch.count);
-            entry.args.setParameter('indirectDraw', device.indirectDrawBuffer);
-            this.counters.clear();
-            device.computeDispatch(entry.emission, 'MeshletPageEmit');
-            device.computeDispatch(entry.expansion, 'MeshletPageIndices');
-            this.setClearDepth(i === 0 ? 1 : undefined);
-            this.render();
-        }
-        device.computeDispatch(this.validation, 'MeshletPageCheck');
-        results.copy(this.state, 0, active.length * MESHLET_COUNTER_U32S * 4, R.HEADER_WORDS * 4);
-    }
 
-    execute() {
-        const { entry, uniforms, batch, probe } = this;
-        const device = /** @type {WebgpuGraphicsDevice} */ (this.device);
-        const { world, bindGroup } = entry;
-        device.setDrawStates(undefined, DepthState.DEFAULT);
-        device.setShader(this.shader);
-        device.setBindGroup(BINDGROUP_VIEW, device.emptyBindGroup);
-        device.setBindGroup(BINDGROUP_MATERIAL, device.emptyBindGroup);
-        bindGroup.commit();
-        device.setBindGroup(BINDGROUP_MESH, bindGroup);
-        uniforms.startUpdate(this.dynamic);
-        uniforms.set('recordSlotWords', world.recordSlotWords);
-        uniforms.set('recordBaseWords', world.recordBaseWords);
-        uniforms.set('pageSizeWords', world.pageSizeBytes / 4);
-        uniforms.set('shadowTiles[0]', batch.tiles);
-        uniforms.set('shadowRight', probe.right);
-        uniforms.set('shadowUp', probe.up);
-        uniforms.set('shadowZ', this.depthAxis);
-        uniforms.endUpdate();
-        device.setBindGroup(BINDGROUP_MESH_UB, this.dynamic.bindGroup, this.dynamic.offsets);
-        for (let i = 0; i < batch.count; i++) {
-            const x = (i % R.GRID) * R.TILE;
-            const y = Math.floor(i / R.GRID) * R.TILE;
-            device.setViewport(x, y, R.TILE, R.TILE);
-            device.setScissor(x, y, R.TILE, R.TILE);
-            this.commands.slotIndex = this.firstSlot + i;
-            device.draw(primitive, this.indices, 1, this.commands);
+        const raster = this.hardware ?? this.compute;
+        if (this.hardware) {
+            this.hardware.probe = probe;
+            this.hardware.batch = batch;
+        } else {
+            this.compute.begin(batch);
         }
+        for (let i = 0; i < active.length; i++) {
+            this.counters.clear();
+            if (this.hardware) {
+                this.hardware.drawWorld(active[i], i);
+            } else {
+                this.compute.drawWorld(active[i], batch, probe);
+            }
+        }
+        device.computeDispatch(raster.validation, 'MeshletPageCheck');
+        results.copy(this.state, 0, active.length * MESHLET_COUNTER_U32S * 4, R.HEADER_WORDS * 4);
     }
 }
 
-export { MeshletShadowRaster };
+export { MeshletShadowRaster, MeshletShadowRasterCompute };
