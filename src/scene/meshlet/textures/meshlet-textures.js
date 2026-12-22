@@ -74,6 +74,11 @@ const texResidencyWord0 = (tex, slot) => (slot & 0xFFFF) | (tex.family << 16) | 
 
 // processMarks bookkeeping and tunables
 const MAX_SOURCE_MIPS = 32;   // fineMask is one bit per source mip; also the (texture, mip) key stride
+// The network scheduler releases a request as soon as its bytes arrive. Bound the entire
+// fetch -> Basis -> upload lifetime too. Leave room for parallel small requests, but only
+// queue four 4K images' worth of work at once per world.
+const MAX_FINE_REQUESTS = 16;
+const MAX_FINE_PIXELS = 4 * 4096 * 4096;
 const CHURN_THRESHOLD = 2;    // evictions per frame above which the fine pool is thrashing
 const MIP_BIAS_ATTACK = 0.5;  // mips per frame the pressure bias rises while thrashing
 const MIP_BIAS_DECAY = 0.05;  // mips per frame it relaxes once evictions stop - 10x slower, hysteresis
@@ -227,6 +232,12 @@ class MeshletTextures {
 
     /** @type {Set<number>} - fine fetches in flight, keyed texIndex * MAX_SOURCE_MIPS + mip. @private */
     _inFlight = new Set();
+
+    /** @private */
+    _finePixelsInFlight = 0;
+
+    /** @type {number[][]} - Scratch request keys by level above the tail. @private */
+    _fineCandidates = [];
 
     /** @type {Uint16Array|null} - per texture, this frame's desired texel rate. @private */
     _desiredTexelRate = null;
@@ -883,14 +894,29 @@ class MeshletTextures {
             }
             tex.lastUsed = this._frame;
 
-            // fetch missing fine mips, coarse to fine
+            // Rebuild the shortlist from current demand. Prioritize the first level above
+            // every visible tail before spending the budget on full-resolution images.
+            if (this._inFlight.size >= MAX_FINE_REQUESTS) continue;
             for (let m = tex.tailStart - 1; m >= desiredMip; m--) {
-                const bit = 1 << m;
                 const key = i * MAX_SOURCE_MIPS + m;
-                if ((tex.fineMask & bit) || this._inFlight.has(key)) continue;
-                this._inFlight.add(key);
-                this._fetchFineMip(i, m);
+                if ((tex.fineMask & (1 << m)) || this._inFlight.has(key)) continue;
+                const candidates = this._fineCandidates[tex.tailStart - 1 - m] ??= [];
+                if (candidates.length >= MAX_FINE_REQUESTS) break;
+                candidates.push(key);
             }
+        }
+        for (const candidates of this._fineCandidates) {
+            if (!candidates) continue;
+            for (const key of candidates) {
+                if (this._inFlight.size >= MAX_FINE_REQUESTS) break;
+                const index = Math.floor(key / MAX_SOURCE_MIPS);
+                const mip = key % MAX_SOURCE_MIPS;
+                const pixels = (this.textures[index].topSize >> mip) ** 2;
+                // Allow a single oversized level to make progress even above the budget.
+                if (this._finePixelsInFlight && this._finePixelsInFlight + pixels > MAX_FINE_PIXELS) continue;
+                this._fetchFineMip(index, mip, key, pixels);
+            }
+            candidates.length = 0;
         }
         this.wantedAboveTail = wantedAboveTail;
         this.slotDenials = denials;
@@ -1112,31 +1138,29 @@ class MeshletTextures {
      *
      * @param {number} texIndex - Flat texture index.
      * @param {number} sourceMip - Source-space mip to load.
+     * @param {number} key - Unique texture and mip request key.
+     * @param {number} pixels - Work reserved until the upload completes.
      * @private
      */
-    _fetchFineMip(texIndex, sourceMip) {
+    _fetchFineMip(texIndex, sourceMip, key, pixels) {
         const tex = this.textures[texIndex];
         // source-mip m maps to manifest mip (m + array.tailMip - tailStart); with the packer's
         // absolute tail cap the two spaces coincide and this is just m
         const manifestMip = sourceMip + (tex.array.tailMip - tex.tailStart);
         const r = tex.array.mipRanges?.[tex.layer]?.[manifestMip];
-        const key = texIndex * MAX_SOURCE_MIPS + sourceMip;
-        if (!r) {
-            this._inFlight.delete(key);
-            return;
-        }
+        if (!r) return;
+        this._inFlight.add(key);
+        this._finePixelsInFlight += pixels;
         const fam = this.families[tex.family];
-        // a request still queued when its slot goes away is dropped unsent
         const tile = tex.tile;
-        const stillWanted = () => !this._destroyed && tex.slot >= 0 && tex.tile === tile;
+        // Allow two missed feedback samples for transient occlusion. A resident slot
+        // alone does not imply demand, as cold tiles can stay allocated indefinitely.
+        const stillWanted = () => !this._destroyed && tex.slot >= 0 && tex.tile === tile && this._frame - tex.lastUsed <= 2;
         tex.source.fetchRegion(tex.array.container.uri, r[0], r[1], FETCH_PRIORITY_FINE, stillWanted).then((bytes) => {
-            if (!bytes || this._destroyed) return null;
+            if (!bytes || !stillWanted()) return null;
             return transcodeKtx2(this.transcode, this.device, bytes.slice(0), FAMILY_HAS_ALPHA[tex.family]);
         }).then((result) => {
-            this._inFlight.delete(key);
-            if (!result || this._destroyed) return;
-            // the tile may have been evicted while the fetch was in flight
-            if (tex.slot < 0 || tex.tile !== tile || !fam.fine) return;
+            if (!result || !stillWanted() || !fam.fine) return;
             this._uploadTile(fam, tex, new Uint8Array(result.levels[0]), sourceMip);
             tex.fineMask |= 1 << sourceMip;
             this.fineFetches++;
@@ -1150,13 +1174,15 @@ class MeshletTextures {
                 this._dirty = true;
             }
         }).catch((err) => {
-            this._inFlight.delete(key);
             // shipped in release builds: a texture stuck on its tail otherwise gives no clue why
             if (!this._warnedFineFailure) {
                 this._warnedFineFailure = true;
                 console.warn(`MeshletTextures: fine mip fetch failed (${tex.array.name} layer ${tex.layer} mip ${sourceMip}): ${err.message}`);
             }
             this.fineFailures++;
+        }).finally(() => {
+            this._inFlight.delete(key);
+            this._finePixelsInFlight -= pixels;
         });
     }
 

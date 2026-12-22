@@ -172,6 +172,98 @@ describe('MeshletTextures', function () {
             textures.destroy();
         });
 
+        const setup4k = (count) => {
+            const textures = new MeshletTextures(device);
+            textures.maxFineSize = 4096;
+            textures.addResource({ arrays: [makeArray('srgb_0', 4096, count, 4)] }, 'x');
+            textures.finalize();
+            const rows = new Int32Array(count * 4).fill(-1);
+            for (let i = 0; i < count; i++) rows[i * 4] = i;
+            textures.setMaterialSlotMap(rows);
+            const fam = textures.families[0];
+            fam.fine = { destroy() {} };
+            textures._initFinePool(fam, count);
+            textures._sources[0].fetchRegion = () => new Promise(() => {});
+            return textures;
+        };
+
+        it('bounds outstanding requests and refines visible tails before finer levels', function () {
+            const textures = setup4k(20);
+            const marks = new Uint32Array(20).fill(192);
+            textures.processMarks(marks);
+            expect(textures.wantedAboveTail).to.equal(20);
+            expect(textures._inFlight.size).to.equal(16);
+            expect(textures._finePixelsInFlight).to.equal(16 * 512 * 512);
+            textures.processMarks(marks);
+            expect(textures._inFlight.size).to.equal(16);
+            textures.destroy();
+        });
+
+        it('limits simultaneous full-size 4K requests by pixel count', function () {
+            const textures = setup4k(6);
+            // Allocate the tiles without starting any requests.
+            const marks = new Uint32Array(6).fill(192);
+            const fetch = textures._fetchFineMip;
+            textures._fetchFineMip = () => {};
+            textures.processMarks(marks);
+            textures._fetchFineMip = fetch;
+            for (const tex of textures.textures) tex.fineMask = 14;
+            textures.processMarks(marks);
+            expect(textures._inFlight.size).to.equal(4);
+            expect(textures._finePixelsInFlight).to.equal(4 * 4096 * 4096);
+            textures.destroy();
+        });
+
+        it('drops stale fetches before Basis and releases the budget for renewed demand', async function () {
+            const { textures } = setup();
+            textures._sources[0].fetchRegion = () => Promise.resolve(new ArrayBuffer(4));
+            let jobs = 0;
+            textures.transcode = () => {
+                jobs++;
+                return false;
+            };
+            const marks = new Uint32Array([FINE, 0, 0]);
+            textures.processMarks(marks);
+            for (let i = 0; i < 3; i++) textures.processMarks(new Uint32Array(3));
+            await new Promise((resolve) => {
+                setTimeout(resolve, 0);
+            });
+            expect(jobs).to.equal(0);
+            expect(textures._finePixelsInFlight).to.equal(0);
+            expect(textures._inFlight.size).to.equal(0);
+            textures.processMarks(marks);
+            await new Promise((resolve) => {
+                setTimeout(resolve, 0);
+            });
+            expect(jobs).to.equal(2);
+            expect(textures.fineFailures).to.equal(2);
+            expect(textures._finePixelsInFlight).to.equal(0);
+            textures.destroy();
+        });
+
+        it('discards late worker results when the camera no longer needs the tile', async function () {
+            const { textures } = setup();
+            textures._sources[0].fetchRegion = () => Promise.resolve(new ArrayBuffer(4));
+            const callbacks = [];
+            textures.transcode = (device, key, bytes, callback) => {
+                callbacks.push(callback);
+                return true;
+            };
+            textures.processMarks(new Uint32Array([FINE, 0, 0]));
+            await Promise.resolve();
+            expect(callbacks).to.have.lengthOf(2);
+            for (let i = 0; i < 3; i++) textures.processMarks(new Uint32Array(3));
+            for (const callback of callbacks) callback(null, { levels: [new ArrayBuffer(4)] });
+            await new Promise((resolve) => {
+                setTimeout(resolve, 0);
+            });
+            expect(textures.fineFetches).to.equal(0);
+            expect(textures.fineFailures).to.equal(0);
+            expect(textures._finePixelsInFlight).to.equal(0);
+            expect(textures._inFlight.size).to.equal(0);
+            textures.destroy();
+        });
+
         it('acquires a free slot, points the residency at it and queues the missing fine mips', function () {
             const { textures, fam } = setup();
             textures.processMarks(new Uint32Array([FINE, 0, 0]));
