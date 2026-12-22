@@ -205,6 +205,25 @@ class MeshletCuller {
      */
     occlusionAdmission = true;
 
+    /**
+     * Multiplier on the LOD threshold of groups hidden behind last frame's HZB (at least 1, which
+     * is off). Only applies while {@link occlusionAdmission} does.
+     *
+     * @type {number}
+     */
+    occludedThresholdScale = 1;
+
+    /**
+     * Triangle size, in render target pixels, below which solid geometry does not refine while
+     * its error is under {@link minTriangleMaxError}; 0 is off.
+     *
+     * @type {number}
+     */
+    minTrianglePixels = 0;
+
+    /** @type {number} - see {@link minTrianglePixels}, in render target pixels. */
+    minTriangleMaxError = 0;
+
     /** @type {Float32Array} - last frame's view-projection, for root admission's HZB test. @private */
     _prevViewProj = new Float32Array(16);
 
@@ -357,6 +376,7 @@ class MeshletCuller {
             compute.setParameter('requests', world.requestsBuffer);
             compute.setParameter('claimBits', view.claimBitsBuffer);
             compute.setParameter('counters', view.countersBuffer);
+            compute.setParameter('hzbTexture', this.dummyHzb);
             return { args, compute };
         });
 
@@ -839,10 +859,12 @@ class MeshletCuller {
         params[row(CULL_PARAMS.PREV_CAMERA) + 0] = prevCamera[0];
         params[row(CULL_PARAMS.PREV_CAMERA) + 1] = prevCamera[1];
         params[row(CULL_PARAMS.PREV_CAMERA) + 2] = prevCamera[2];
-        params[row(CULL_PARAMS.PREV_CAMERA) + 3] = prevValid ? 1 : 0;
+        params[row(CULL_PARAMS.PREV_CAMERA) + 3] = prevValid ? Math.max(this.occludedThresholdScale, 1) : 0;
         params[row(CULL_PARAMS.PREV_VIEW_DIR) + 0] = prevCamera[3];
         params[row(CULL_PARAMS.PREV_VIEW_DIR) + 1] = prevCamera[4];
         params[row(CULL_PARAMS.PREV_VIEW_DIR) + 2] = prevCamera[5];
+        params[row(CULL_PARAMS.TRIANGLE_LIMIT) + 0] = this.minTrianglePixels * this.pressureScale;
+        params[row(CULL_PARAMS.TRIANGLE_LIMIT) + 1] = this.minTriangleMaxError * this.pressureScale;
         // this frame's camera and pyramid are what the next frame's admission tests against
         this._prevViewProj.set(viewProj);
         prevCamera[0] = cameraPos.x;
@@ -965,6 +987,7 @@ class MeshletCuller {
             args.setParameter('dispatchSlot', this._dispatchSlotStages + index);
             args.setParameter('indirectDispatch', device.indirectDispatchBuffer);
             args.setupDispatch(1);
+            compute.setParameter('hzbTexture', this._hzbTexture ?? this.dummyHzb);
             compute.setupDispatch(MESHLET_STRIDED_GROUPS);
         }
 

@@ -146,7 +146,8 @@ export const CUT_ROW = {
     COARSE_RECORDS: 7,
     GROUP_SPHERE: 8,    // 4 f32: the bounds every coarse member shares
     GROUP_ERROR: 12,    // f32: the members' cluster error
-    LOD_LEVEL: 13
+    LOD_LEVEL: 13,
+    TRIANGLE_SIZE: 14   // f32: about the side of a square with the members' mean triangle area
 };
 
 /**
@@ -155,7 +156,7 @@ export const CUT_ROW = {
  * @type {number}
  * @ignore
  */
-export const CUT_ROW_HEADER_U32S = 14;
+export const CUT_ROW_HEADER_U32S = 15;
 
 /**
  * Words per row of the objectData buffer. The buffer holds one row per instance, then one row
@@ -259,16 +260,20 @@ export const CULL_PARAMS = {
     // per draw bucket, the root admission size cut (px) in xyz; w = the fraction of it an
     // instance admitted last frame may shrink to before it is dropped (hysteresis)
     BUCKET_ROOT: 29,
-    // last frame's view-projection (4 rows), then its camera position (xyz; w = 1 when last
-    // frame's HZB is valid to test against, 0 when not) and view direction: root admission tests
-    // instances against the pyramid last frame built, so it needs the camera that built it
+    // last frame's view-projection (4 rows), then its camera position (xyz; w = the
+    // LOD threshold scale of hidden groups, at least 1, when last frame's HZB is valid to test
+    // against, 0 when not) and view direction: root admission and the cut test instances and
+    // groups against the pyramid last frame built, so it needs the camera that built it
     PREV_VIEW_PROJ: 30,
     PREV_CAMERA: 34,
-    PREV_VIEW_DIR: 35
+    PREV_VIEW_DIR: 35,
+    // the triangle size rule of solids, in render target pixels: x = the size below which they do
+    // not refine (0 = off), y = the error above which they refine all the same
+    TRIANGLE_LIMIT: 36
 };
 
 /** vec4 rows in the cull parameter buffer. @type {number} */
-export const CULL_PARAMS_VEC4S = 36;
+export const CULL_PARAMS_VEC4S = 37;
 
 /**
  * Priority bands of GPU root admission. Instances are ranked by projected size - the quantity

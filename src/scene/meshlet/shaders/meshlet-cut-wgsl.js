@@ -1,10 +1,10 @@
 import {
-    CULL_PARAMS, CUT_BUDGET, CUT_CHILD_U32S, CUT_ROW, CUT_ROW_HEADER_U32S, MESHLET_COUNTER, MESHLET_CUT_INVALID, MESHLET_CUT_ROOT_FLAG,
+    CULL_PARAMS, CUT_BUDGET, CUT_CHILD_U32S, CUT_ROW, CUT_ROW_HEADER_U32S, MESHLET_BUCKET_OPAQUE, MESHLET_COUNTER, MESHLET_CUT_INVALID, MESHLET_CUT_ROOT_FLAG,
     MESHLET_LIST_WORKGROUP, MESHLET_NO_PARENT, MESHLET_REF_SLOT_SHIFT
 } from '../constants.js';
 import {
-    meshletBucketWGSL, meshletCullParamsWGSL, meshletCullVolumeWGSL, meshletDispatchArgsWGSL, meshletDispatchGroupWGSL, meshletRequestPagesWGSL,
-    meshletStridedMainWGSL
+    meshletBucketWGSL, meshletCullParamsWGSL, meshletCullVolumeWGSL, meshletDispatchArgsWGSL, meshletDispatchGroupWGSL, meshletHzbVisibleWGSL,
+    meshletRequestPagesWGSL, meshletStridedMainWGSL
 } from './meshlet-cull-common-wgsl.js';
 import { meshletStructsWGSL, meshletObjectDataWGSL } from './meshlet-page-wgsl.js';
 
@@ -29,6 +29,8 @@ const cutShader = entry => /* wgsl */ `
     var<storage, read_write> requests: array<atomic<u32>>;
     var<storage, read_write> claimBits: array<atomic<u32>>;
     var<storage, read_write> counters: array<atomic<u32>>;
+    // last frame's pyramid (a placeholder when it is not valid - see PREV_CAMERA.w)
+    var hzbTexture: texture_2d<f32>;
 
     fn bitSet(bit: u32) -> bool {
         return (atomicLoad(&claimBits[bit >> 5u]) & (1u << (bit & 31u))) != 0u;
@@ -37,6 +39,7 @@ const cutShader = entry => /* wgsl */ `
         atomicOr(&claimBits[bit >> 5u], 1u << (bit & 31u));
     }
     ${meshletCullVolumeWGSL}
+    ${meshletHzbVisibleWGSL}
     ${meshletRequestPagesWGSL}
     ${meshletDispatchGroupWGSL}
 
@@ -86,6 +89,14 @@ const cutShader = entry => /* wgsl */ `
         #endif
         let worldError = bitcast<f32>(cutGroups[offset + ${CUT_ROW.GROUP_ERROR}u]) * object.maxScale;
         var refine = worldError * scale > bucketLod;
+        // Solids stop where their triangles are already small enough on screen, as finer ones
+        // would mostly alias - unless the error is large, where simplification has broken the
+        // shape up. Foliage thins out when coarsened, so error alone decides there.
+        let triangleLimit = uniform.cullParams[${CULL_PARAMS.TRIANGLE_LIMIT}u].xy;
+        if (refine && bucket == ${MESHLET_BUCKET_OPAQUE}u && triangleLimit.x > 0.0) {
+            let triangleSize = bitcast<f32>(cutGroups[offset + ${CUT_ROW.TRIANGLE_SIZE}u]) * object.maxScale;
+            refine = triangleSize * scale > triangleLimit.x || worldError * scale > triangleLimit.y;
+        }
         // Shadow views also refine as far as the viewing camera does. A far cascade's texel
         // spans metres, and a caster simplified to a few of them stands proud of the surface
         // the camera draws - which then shadows itself in broad blotches no bias covers.
@@ -96,6 +107,20 @@ const cutShader = entry => /* wgsl */ `
             refine = worldError * priority.w / cameraDistance > cameraLod;
         }
         if (!refine) { return false; }
+        // A group wholly behind what last frame drew refines only to a coarser threshold, so
+        // hidden geometry spends little of the cut. Its bounds enclose those of every finer
+        // group that depends on it, so no visible group is ever held back. What the coarser cut
+        // selects still passes the cluster occlusion test, and stands in for one frame when
+        // the group is revealed.
+        let prevCamera = uniform.cullParams[${CULL_PARAMS.PREV_CAMERA}u];
+        if (prevCamera.w > 1.0 && worldError * scale <= bucketLod * prevCamera.w) {
+            let prevViewProj = mat4x4f(
+                uniform.cullParams[${CULL_PARAMS.PREV_VIEW_PROJ}u], uniform.cullParams[${CULL_PARAMS.PREV_VIEW_PROJ + 1}u],
+                uniform.cullParams[${CULL_PARAMS.PREV_VIEW_PROJ + 2}u], uniform.cullParams[${CULL_PARAMS.PREV_VIEW_PROJ + 3}u]);
+            if (!hzbVisibleFrom(prevViewProj, prevCamera.xyz, uniform.cullParams[${CULL_PARAMS.PREV_VIEW_DIR}u].xyz, center, radius)) {
+                return false;
+            }
+        }
         // An off-frustum group still refines by distance, otherwise an on-screen replacement
         // depending on it (a DAG group straddling the screen edge) stays coarse up close. Its
         // finer members are never drawn - compaction skips children of flagged groups - so it

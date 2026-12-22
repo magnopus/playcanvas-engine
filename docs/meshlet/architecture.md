@@ -110,7 +110,7 @@ The persistent visibility bit of each (instance, meshlet) pair means "visible th
 2. `MeshletHzb` builds a max-depth pyramid in linear view depth from the phase-1 depth plus the scene's opaque layers. Mip 0 is a fragment pass (depth textures cannot be storage-written), and the remaining mips are compute.
 3. Phase 2 re-tests the same selected cut against the pyramid, draws only the newly visible pairs, and sets or clears their bits.
 
-Root admission also tests instances against the previous frame's pyramid (`occlusionAdmission`), but only while that pyramid is the same texture at the same size. Otherwise occluded instances would spend capacity that visible ones need. Occlusion needs a depth source: either a render target with a depth texture, or a CameraFrame that renders linear scene depth (`wantsSceneDepth`). Without one, the view falls back to single-phase culling with a warning.
+Root admission also tests instances against the previous frame's pyramid (`occlusionAdmission`), but only while that pyramid is the same texture at the same size. Otherwise occluded instances would spend capacity that visible ones need. The cut runs the same test on each replacement group: a hidden group only refines to `occludedThresholdScale` times the LOD threshold (default 4). Its bounds enclose those of every finer group that depends on it, so this never holds visible geometry back. Occlusion needs a depth source: either a render target with a depth texture, or a CameraFrame that renders linear scene depth (`wantsSceneDepth`). Without one, the view falls back to single-phase culling with a warning.
 
 ### Hybrid software rasterization (experimental)
 
@@ -168,7 +168,7 @@ GPU phase-1 chain per view. It is one compute pass, or one pass per stage when t
 1. **Cell cull** → indirect args (one workgroup per visible cell).
 2. **Root classify**: drop instances that are hidden, non-casting (shadow views), off-frustum, or behind last frame's HZB. Rank the rest by projected size into 16 log bands, with hysteresis from last frame's admissions. Then band args and a scatter into band order.
 3. **Root admit**, once per band, largest first: needs the root pages resident, reserves root indices and records against capacity (`rootBudgetFraction` under a budget), and queues root-emit chunks and root-owned cut tasks.
-4. **Queued cut stages**, coarse level to fine: an args pass, then one thread per queued task. Each task decides whether its replacement group refines (error against `dagPixelThreshold × pressureScale × bucket scale`, pages resident, capacity) and queues the tasks it owns. Missing pages are marked `MISSING` in the requests buffer.
+4. **Queued cut stages**, coarse level to fine: an args pass, then one thread per queued task. Each task decides whether its replacement group refines (error against `dagPixelThreshold × pressureScale × bucket scale`, pages resident, capacity; with `minTrianglePixels` set, solids also stop once their triangles are that small on screen, unless the error exceeds `minTriangleMaxError`) and queues the tasks it owns. Missing pages are marked `MISSING` in the requests buffer.
 5. **Cut emit**: one thread per queue entry. A meshlet is selected when its parent group refined and its own group did not.
 6. **Meshlet cull**: frustum, cone backface (backface-culled bucket only), and the occlusion phase test. Survivors append a record, reserve a bucket index range, mark their page `USED`, and write texel-rate marks.
 7. **Finalize args**: one `DrawIndexedIndirect` per bucket, plus the index-write dispatch.

@@ -226,6 +226,22 @@ function fingerprintRecords(source) {
 function buildCutTable(source) {
     const count = source.length / MESHLET_DATA_U32S;
     const words = new U32Builder();
+    // The records hold no areas. A cluster is a compact surface patch, so its own sphere's disc
+    // is close enough; the group's sphere is not, as it also encloses every finer level's.
+    const floats = new Float32Array(source.buffer, source.byteOffset, source.length);
+    const size = new Float32Array(1);
+    const sizeBits = new Uint32Array(size.buffer);
+    const triangleSize = (members) => {
+        let area = 0, triangles = 0;
+        for (const m of members) {
+            const row = m * MESHLET_DATA_U32S;
+            const count = source[row + M.TRIANGLE_COUNT];
+            if (count) area += Math.PI * floats[row + M.SPHERE + 3] ** 2;
+            triangles += count;
+        }
+        size[0] = triangles ? Math.sqrt(area / triangles) : 0;
+        return sizeBits[0];
+    };
     const levelSet = new Set();
     const floorPages = new Map();
     const birth = new Uint32Array(count).fill(MESHLET_NO_PARENT);
@@ -302,7 +318,7 @@ function buildCutTable(source) {
         words.push(group.start, parents.size, offset + H + parents.size * 3, pages.size,
             fineCost[0], coarseCost[0], fineCost[1], coarseCost[1]);
         words.push(source[rep + M.GROUP_SPHERE], source[rep + M.GROUP_SPHERE + 1], source[rep + M.GROUP_SPHERE + 2],
-            source[rep + M.GROUP_SPHERE + 3], source[rep + M.CLUSTER_ERROR], group.level);
+            source[rep + M.GROUP_SPHERE + 3], source[rep + M.CLUSTER_ERROR], group.level, triangleSize(coarse));
         for (const [parent, members] of parents) {
             const [indices, records] = costs(members);
             words.push(parent, indices, records);
@@ -330,7 +346,7 @@ function buildCutTable(source) {
     // (the chunk count, then each list's count and its roots as child entries), which the
     // admission queues for the emit pass.
     words.push(0, 0, rootOffset + H, rootPages.size, rootCost[0], 0, rootCost[1], 0);
-    words.push(0, 0, 0, 0, 0, 0);
+    words.push(0, 0, 0, 0, 0, 0, 0);
     for (const page of rootPages) words.push1(page);
     words.push1(rootOwned.length);
     for (const task of rootOwned) words.push1(task);
@@ -420,7 +436,7 @@ function relocateCutTable(table, out, first, pageBase, bucket) {
 }
 
 const TABLE_HEADER_WORDS = 6;
-const TABLES_MAGIC = 0x33545543; // 'CUT3': group fields in the row header, children as (birth, page ref)
+const TABLES_MAGIC = 0x34545543; // 'CUT4': group fields and triangle size in the row header, children as (birth, page ref)
 
 /**
  * Packs a resource's cut tables, one slot per primitive (null where none was built), into one

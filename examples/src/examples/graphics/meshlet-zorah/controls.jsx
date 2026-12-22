@@ -134,6 +134,15 @@ export function Controls({ observer }) {
                     precision={2}
                 />
             </LabelGroup>
+            <LabelGroup text='Min triangle px'>
+                <SliderInput
+                    binding={new BindingTwoWay()}
+                    link={{ observer, path: 'data.minTriangle' }}
+                    min={0}
+                    max={4}
+                    precision={2}
+                />
+            </LabelGroup>
             <LabelGroup text='In view'>
                 <Label binding={new BindingTwoWay()} link={{ observer, path: 'data.stats' }} />
             </LabelGroup>

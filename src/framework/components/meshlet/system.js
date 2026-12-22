@@ -644,6 +644,68 @@ class MeshletComponentSystem extends ComponentSystem {
     }
 
     /**
+     * Sets the multiplier on {@link dagPixelThreshold} for geometry wholly hidden behind last
+     * frame's depth, so the cut does not refine, stream or spend its budget on it at full detail. Higher values
+     * save more, but geometry that comes into view shows that much coarser for a frame, or until
+     * its pages stream in. 1 turns it off. Only applies while {@link occlusionAdmission} does.
+     *
+     * @type {number}
+     */
+    set occludedThresholdScale(value) {
+        if (this.group) this.group.occludedThresholdScale = value;
+    }
+
+    /**
+     * Gets the multiplier on the pixel threshold of hidden geometry.
+     *
+     * @type {number}
+     */
+    get occludedThresholdScale() {
+        return this._group?.occludedThresholdScale ?? MESHLET_DEFAULTS.occludedThresholdScale;
+    }
+
+    /**
+     * Sets the triangle size, in render target pixels, below which opaque single-sided geometry
+     * does not refine (the side of a square with a triangle's mean area), while its error is
+     * under {@link minTriangleMaxError}.
+     * Error alone keeps refining dense distant surfaces into triangles smaller than a pixel.
+     * With this set, {@link dagPixelThreshold} can be finer for near surfaces. 0 turns it off.
+     *
+     * @type {number}
+     */
+    set minTrianglePixels(value) {
+        if (this.group) this.group.minTrianglePixels = value;
+    }
+
+    /**
+     * Gets the triangle size below which opaque single-sided geometry does not refine.
+     *
+     * @type {number}
+     */
+    get minTrianglePixels() {
+        return this._group?.minTrianglePixels ?? MESHLET_DEFAULTS.minTrianglePixels;
+    }
+
+    /**
+     * Sets the error in pixels, measured like {@link dagPixelThreshold}, above which geometry
+     * refines however small its triangles are (see {@link minTrianglePixels}). Defaults to 16.
+     *
+     * @type {number}
+     */
+    set minTriangleMaxError(value) {
+        if (this.group) this.group.minTriangleMaxError = value;
+    }
+
+    /**
+     * Gets the error above which geometry refines however small its triangles are.
+     *
+     * @type {number}
+     */
+    get minTriangleMaxError() {
+        return this._group?.minTriangleMaxError ?? MESHLET_DEFAULTS.minTriangleMaxError;
+    }
+
+    /**
      * Sets the camera meshlets are culled and drawn for. When null (the default), the first
      * camera of the layer composition is used.
      *
