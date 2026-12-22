@@ -65,9 +65,9 @@ class RenderPassMeshletDraw extends RenderPass {
      * frameUpdate: one entry pointing at the borrowed light layer; the allocator writes
      * lightClusters.
      *
-     * @type {Array<{ layer: Layer|null, lightClusters: object|null }>}
+     * @type {Array<{ layer: Layer|null, lightClusters: object|null, meshInstances: MeshInstance[] }>}
      */
-    layerRenderSteps = [{ layer: null, lightClusters: null }];
+    layerRenderSteps = [{ layer: null, lightClusters: null, meshInstances: this.meshInstances }];
 
     /**
      * The options handed to the forward layer render, reused every frame.

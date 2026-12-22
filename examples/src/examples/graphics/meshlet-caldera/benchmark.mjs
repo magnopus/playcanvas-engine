@@ -240,6 +240,22 @@ export const runBenchmark = async ({ app, camera, controls, params, manifest, de
         gpuProfiler.passDetail = true;
     }
     const directors = () => app.systems.meshlet.directors.filter((d) => d.world.finalized);
+    const demand = app.systems.meshlet.group?.shadowDemand;
+    const snapshot = () => demand && ({
+        casters: demand.casters && { ...demand.casters.totals },
+        samples: demand.samples,
+        skipped: demand.skipped,
+        pages: demand.totalPages,
+        newPages: demand.totalNew,
+        missing: demand.totalMissing,
+        updates: demand.totalUpdates,
+        fallback: demand.totalFallback,
+        pixels: demand.totalPixels,
+        reused: demand.totalReused,
+        gap: demand.totalGap,
+        levels: Array.from(demand.levelPages),
+        coverage: Array.from(demand.levelPixels)
+    });
     const streamCounters = () =>
         directors().reduce(
             (acc, d) => {
@@ -392,6 +408,9 @@ export const runBenchmark = async ({ app, camera, controls, params, manifest, de
             const gpuSamples = [];
             const missingSamples = [];
             const gpuPassSums = new Map();
+            const emittedSamples = [];
+            if (demand?.casters) demand.casters.onSample = n => emittedSamples.push(n);
+            const demandStart = snapshot();
             const streamStart = streamCounters();
             const t0 = performance.now();
             let last = t0;
@@ -440,6 +459,60 @@ export const runBenchmark = async ({ app, camera, controls, params, manifest, de
             legFrames.forEach((values, k) => {
                 passResult.legs[`${WAYPOINTS[k][1]} -> ${WAYPOINTS[k + 1][1]}`] = summarize(values);
             });
+            const end = snapshot();
+            if (end && demandStart) {
+                const samples = end.samples - demandStart.samples;
+                const average = (n) => Math.round(100 * n / Math.max(1, samples)) / 100;
+                const pixels = end.pixels - demandStart.pixels;
+                passResult.shadowDemand = {
+                    slots: demand.cache.capacity,
+                    updates: demand.cache.budget,
+                    pitch: demand.pitch,
+                    samples,
+                    skipped: end.skipped - demandStart.skipped,
+                    pagesAvg: average(end.pages - demandStart.pages),
+                    newAvg: average(end.newPages - demandStart.newPages),
+                    missingAvg: average(end.missing - demandStart.missing),
+                    updatesAvg: average(end.updates - demandStart.updates),
+                    receiverPixelsAvg: average(pixels),
+                    fallbackPct: 100 * (end.fallback - demandStart.fallback) / Math.max(1, pixels),
+                    reuseGapFrames: (end.gap - demandStart.gap) / Math.max(1, end.reused - demandStart.reused),
+                    levelPagesAvg: end.levels.map((n, i) => average(n - demandStart.levels[i])),
+                    levelPixelsAvg: end.coverage.map((n, i) => average(n - demandStart.coverage[i])),
+                    gpuMs: (gpuPassSums.get('MeshletShadowDemand') ?? 0) / Math.max(1, gpuSamples.length)
+                };
+                if (end.casters) {
+                    demand.casters.onSample = null;
+                    emittedSamples.sort((a, b) => a - b);
+                    const c = end.casters;
+                    for (const key of Object.keys(c)) c[key] -= demandStart.casters[key];
+                    const frames = Math.max(1, c.samples);
+                    const time = name => (gpuPassSums.get(name) ?? 0) / Math.max(1, gpuSamples.length);
+                    passResult.shadowCasters = {
+                        ...c,
+                        trianglesAvg: c.triangles / frames,
+                        emittedAvg: c.emitted / frames,
+                        emittedP95: emittedSamples[Math.floor(emittedSamples.length * 0.95)] ?? 0,
+                        emittedPeak: emittedSamples[emittedSamples.length - 1] ?? 0,
+                        withinLevelDuplicates: c.emitted - c.perLevel,
+                        acrossLevelDuplicates: c.perLevel - c.triangles,
+                        indexMiBAvg: c.emitted * 12 / (1048576 * frames),
+                        meshletAmplification: c.copies / Math.max(1, c.meshlets),
+                        triangleAmplification: c.emitted / Math.max(1, c.triangles),
+                        combinedTraversalMs: time('MeshletCombinedTraversal'),
+                        combinedOverlapMs: time('MeshletCombinedOverlap'),
+                        traversalMs: time('MeshletCasterTraversal'),
+                        sphereOverlapMs: time('MeshletSphereOverlap'),
+                        admitMs: time('MeshletPageAdmit'),
+                        emitMs: time('MeshletPageEmit'),
+                        indicesMs: time('MeshletPageIndices'),
+                        rasterMs: time('MeshletPageRaster'),
+                        overlapMs: time('MeshletCasterOverlap')
+                    };
+                    console.log(`Benchmark shadow casters ${JSON.stringify(passResult.shadowCasters)}`);
+                }
+                console.log(`Benchmark shadow demand ${JSON.stringify(passResult.shadowDemand)}`);
+            }
             results.passes[mode] = passResult;
             console.log(
                 `Benchmark ${mode}: avg ${passResult.avgMs} ms, p99 ${passResult.p99Ms} ms, max ${passResult.maxMs} ms, >50 ms: ${passResult.over50}, >100 ms: ${passResult.over100}`

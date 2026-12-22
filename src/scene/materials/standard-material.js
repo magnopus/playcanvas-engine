@@ -13,6 +13,7 @@ import {
     FRESNEL_NONE,
     FRESNEL_SCHLICK,
     PARALLAX_OFFSET,
+    SHADER_MOTION,
     SHADER_PICK,
     SHADER_PREPASS,
     SPECOCC_AO,
@@ -2034,11 +2035,12 @@ class StandardMaterial extends Material {
 
         const { device, scene, pass, objDefs, lightList, cameraShaderParams, vertexFormat } = params;
 
-        // Minimal options for Depth, Shadow and Prepass passes, and the outline pass, in which the lit
-        // shader outputs the outline color instead of the lit result, so only the opacity is needed
+        // Minimal options for Depth, Shadow, Prepass and Motion passes, and the outline pass, in which
+        // the lit shader outputs the outline color instead of the lit result, so only the opacity is needed
         const shaderPassInfo = ShaderPass.get(device).getByIndex(pass);
         const outlinePass = shaderPassInfo.defines.has('PCOUTLINE_PASS');
-        const minimalOptions = pass === SHADER_PICK || pass === SHADER_PREPASS || shaderPassInfo.isShadow || outlinePass;
+        const minimalOptions = pass === SHADER_PICK || pass === SHADER_PREPASS || pass === SHADER_MOTION ||
+            shaderPassInfo.isShadow || outlinePass;
         let options = minimalOptions ? standard.optionsContextMin : standard.optionsContext;
         options.defines = ShaderUtils.getCoreDefines(this, params);
 

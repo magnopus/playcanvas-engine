@@ -7,6 +7,8 @@
 // Toggle two-phase HZB occlusion and watch the triangle count drop when buildings occlude the
 // street. The camera sways on its own until the first click, wheel or key press, then the
 // camera controls take over (orbit with the left button, fly with the right button and WASD).
+// ?virtual=1 uses virtual sun shadows on meshlets. ?local=spot|point|both adds conventional
+// shadowed lights. Use ?grid=0&reference=0 to isolate the Bistro without the test geometry.
 // Needs a local Bistro bake, see examples/assets/meshlets/README.md.
 //
 // @flag WEBGL_DISABLED
@@ -14,7 +16,6 @@
 
 import { CameraControls } from 'playcanvas/scripts/esm/camera-controls.mjs';
 import {
-    ADDRESS_CLAMP_TO_EDGE,
     BLEND_NORMAL,
     FILLMODE_NONE,
     FOG_LINEAR,
@@ -25,24 +26,22 @@ import {
     Asset,
     AssetListLoader,
     CameraComponentSystem,
+    CameraFrame,
     Color,
     ContainerHandler,
     Entity,
-    FILTER_NEAREST,
     LightComponentSystem,
     Mat4,
     MESHLET_COLOR_MODE,
     MeshletComponentSystem,
-    PIXELFORMAT_BGRA8,
-    PIXELFORMAT_DEPTH,
+    MeshletShadowDemand,
     Quat,
     RenderComponentSystem,
-    RenderTarget,
+    SHADOW_PCSS_32F,
     ScriptComponentSystem,
     StandardMaterial,
     TEXTURETYPE_RGBP,
     TRACEID_GPU_TIMINGS,
-    Texture,
     TextureHandler,
     Tracing,
     Vec3,
@@ -155,8 +154,20 @@ data.set('data', {
 // the component system owns the director (and wires the KTX2 transcoder); this example
 // drives the director directly instead of adding meshlet components
 const director = app.systems.meshlet.director;
-// set before the first build - the budget reserves per-view state, cascades included
-director.shadowsEnabled = !!data.get('data.shadows');
+const virtualSun = params.get('virtual') === '1';
+const local = params.get('local');
+const spot = local === 'spot' || local === 'both';
+const point = local === 'point' || local === 'both';
+const localFaces = (spot ? 1 : 0) + (point ? 6 : 0);
+const conventional = !virtualSun || localFaces > 0;
+
+// Allow for the cascade slider's maximum as well as every local face. The virtual sun
+// has its own scratch storage and does not consume any conventional views.
+if (localFaces) {
+    director.shadowBudgetCascades = localFaces + (virtualSun ? 0 : 4);
+    director.shadowRenderer.maxShadowViews = Math.max(director.shadowRenderer.maxShadowViews, director.shadowBudgetCascades);
+}
+director.shadowsEnabled = conventional && !!data.get('data.shadows');
 director.world.poolBytes = Math.round(data.get('data.geoPoolMb')) * 1024 * 1024;
 director.world.initialIndices = 2 * 1024 * 1024;
 // surface an unachievable budget in the panel rather than leaving the user to wonder why the
@@ -255,41 +266,12 @@ fieldAway.set(-Math.sin(camA), 0, -Math.cos(camA)).normalize();
 fieldRight.cross(fieldAway, Vec3.UP).normalize();
 rebuild(data.get('data.gridSize'));
 
-// occlusion needs a sampleable depth texture: render the camera into an offscreen target and
-// blit the color to the backbuffer at the end of the frame
-const width = device.width;
-const height = device.height;
-const colorTexture = new Texture(device, {
-    name: 'SceneColor',
-    width,
-    height,
-    format: PIXELFORMAT_BGRA8,
-    mipmaps: false,
-    minFilter: FILTER_NEAREST,
-    magFilter: FILTER_NEAREST,
-    addressU: ADDRESS_CLAMP_TO_EDGE,
-    addressV: ADDRESS_CLAMP_TO_EDGE
-});
-const depthTexture = new Texture(device, {
-    name: 'SceneDepth',
-    width,
-    height,
-    format: PIXELFORMAT_DEPTH,
-    mipmaps: false,
-    minFilter: FILTER_NEAREST,
-    magFilter: FILTER_NEAREST,
-    addressU: ADDRESS_CLAMP_TO_EDGE,
-    addressV: ADDRESS_CLAMP_TO_EDGE
-});
-const renderTarget = new RenderTarget({ colorBuffer: colorTexture, depthBuffer: depthTexture });
-
 const camera = new Entity();
 camera.addComponent('camera', {
     clearColor: new Color(0.08, 0.09, 0.11),
     nearClip: Math.max(radius * 0.001, 0.01),
     farClip: radius * 10
 });
-camera.camera.renderTarget = renderTarget;
 camera.addComponent('script');
 app.root.addChild(camera);
 director.cameraComponent = camera.camera;
@@ -322,13 +304,59 @@ sun.addComponent('light', {
     type: 'directional',
     color: new Color(1, 0.95, 0.85),
     intensity: 1.2,
-    castShadows: true,
+    castShadows: !virtualSun,
     shadowBias: 0.2,
     normalOffsetBias: 0.5,
     shadowResolution: 2048
 });
 sun.setEulerAngles(55, 25, 0);
 app.root.addChild(sun);
+const sunLight = sun.light;
+if (virtualSun && params.get('pcss') === '1') {
+    sunLight.shadowType = SHADOW_PCSS_32F;
+    // Angular radius of the sun in radians for linear contact hardening.
+    sunLight.penumbraSize = Math.max(0, Number(params.get('penumbra') ?? 0.00465) || 0);
+    sunLight.penumbraFalloff = Math.max(1, Number(params.get('falloff')) || 1);
+    sunLight.shadowBlockerSamples = Math.min(64, Math.max(0, Number(params.get('blockers') ?? 16) | 0));
+    sunLight.shadowSamples = Math.min(64, Math.max(1, Number(params.get('samples') ?? 16) | 0));
+}
+
+const demand = virtualSun ? new MeshletShadowDemand(device, camera.camera.camera, sunLight.light, 0, 512, 32, 1, 'virtual') : null;
+if (demand) app.systems.meshlet.group.shadowDemand = demand;
+
+// Both two-phase occlusion and virtual receiver marking use CameraFrame's scene depth.
+const cameraFrame = new CameraFrame(app, camera.camera);
+cameraFrame.rendering.samples = 1;
+cameraFrame.bloom.enabled = false;
+cameraFrame.update();
+app.on('destroy', () => cameraFrame.destroy());
+
+// Keep the local lights on the engine's shadow atlas even when the sun uses virtual pages.
+const localLights = [];
+for (const type of ['spot', 'omni']) {
+    if (type === 'spot' ? !spot : !point) continue;
+    const light = new Entity(type);
+    light.addComponent('light', {
+        type,
+        color: type === 'spot' ? new Color(1, 0.75, 0.45) : new Color(0.5, 0.75, 1),
+        intensity: 4,
+        range: 18,
+        innerConeAngle: 25,
+        outerConeAngle: 45,
+        // The point shader scales its normal offset by distance. The spot uses world units.
+        shadowBias: 0.2,
+        normalOffsetBias: type === 'spot' ? 0.02 : 0.01,
+        castShadows: true
+    });
+    // Place the cone over the kerb, clear of the shop roof.
+    if (type === 'spot') {
+        light.setPosition(streetCenter.x + 3, 6, streetCenter.z + 8);
+    } else {
+        light.setPosition(streetCenter.x - 4, 4, streetCenter.z);
+    }
+    app.root.addChild(light);
+    localLights.push(light);
+}
 
 // reference StandardMaterial sphere in the street - lit meshlets must match its shading
 const refMaterial = new StandardMaterial();
@@ -341,6 +369,7 @@ const refSphere = new Entity('RefSphere');
 refSphere.addComponent('render', { type: 'sphere', material: refMaterial, castShadows: true });
 refSphere.setLocalScale(2, 2, 2);
 refSphere.setLocalPosition(streetCenter.x + 8, 2, streetCenter.z + 4);
+refSphere.enabled = params.get('reference') !== '0';
 app.root.addChild(refSphere);
 
 // transparent slab straddling the street, to check draw ordering: it composites over the
@@ -368,10 +397,6 @@ wallMaterial.update();
 const occluder = new Entity('OccluderWall');
 occluder.addComponent('render', { type: 'box', material: wallMaterial, castShadows: false });
 app.root.addChild(occluder);
-
-app.on('postrender', () => {
-    device.copyRenderTarget(renderTarget, null, true, false);
-});
 
 // ?wall=closed|open parks the occluder instead of sliding it
 const wallMode = params.get('wall') ?? 'slide';
@@ -510,10 +535,19 @@ app.on('update', (dt) => {
     // meshlet shadow casting. Cascade count and shadow distance together set the light-space
     // texel rate, which is what decides whether cast detail is visible at all - a single
     // cascade stretched over the whole block gives each shopfront a couple of texels.
-    director.shadowsEnabled = !!data.get('data.shadows');
+    director.shadowsEnabled = conventional && !!data.get('data.shadows');
     sun.light.numCascades = Math.round(data.get('data.cascades'));
     const dist = data.get('data.shadowDist');
     sun.light.shadowDistance = dist > 0 ? dist : radius * 0.6;
+    if (demand) {
+        demand.distance = dist;
+        demand.casters.virtual.enabled = sun.enabled && !!data.get('data.shadows');
+    }
+    for (let i = 0; i < localLights.length; i++) {
+        const light = localLights[i];
+        light.enabled = sun.enabled;
+        light.light.castShadows = !!data.get('data.shadows');
+    }
 
     app.scene.envAtlas = data.get('data.ibl') ? assets.helipad.resource : null;
     const fogMode = data.get('data.fog');

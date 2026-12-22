@@ -9,6 +9,7 @@ import { ColorLutEffect } from '../effects/color-lut/color-lut-effect.js';
 import { DofEffect } from '../effects/dof/dof-effect.js';
 import { FringingEffect } from '../effects/fringing/fringing-effect.js';
 import { GradingEffect } from '../effects/grading/grading-effect.js';
+import { MotionBlurEffect } from '../effects/motion-blur/motion-blur-effect.js';
 import { SsaoEffect } from '../effects/ssao/ssao-effect.js';
 import { TaaEffect } from '../effects/taa/taa-effect.js';
 import { VignetteEffect } from '../effects/vignette/vignette-effect.js';
@@ -217,6 +218,14 @@ class CameraFrame {
     taa;
 
     /**
+     * The motion blur effect, registered with this camera frame. Its parameters are assigned
+     * directly.
+     *
+     * @type {MotionBlurEffect}
+     */
+    motionBlur;
+
+    /**
      * The fringing effect, registered with this camera frame. Its parameters are assigned
      * directly.
      *
@@ -295,6 +304,7 @@ class CameraFrame {
         // samples of the scene texture, which would discard the sharpening of those channels.
         const device = app.graphicsDevice;
         this.taa = new TaaEffect(device);
+        this.motionBlur = new MotionBlurEffect(device);
         this.fringing = new FringingEffect(device);
         this._cas = new CasEffect(device);
         this.dof = new DofEffect(device);
@@ -305,7 +315,7 @@ class CameraFrame {
         this.grading = new GradingEffect(device);
         this.colorLUT = new ColorLutEffect(device);
         this.vignette = new VignetteEffect(device);
-        this._builtInEffects = [this.taa, this.fringing, this._cas, this.dof, this.ssao, this.volumetricFog, this.bloom, this.colorEnhance, this.grading, this.colorLUT, this.vignette];
+        this._builtInEffects = [this.taa, this.motionBlur, this.fringing, this._cas, this.dof, this.ssao, this.volumetricFog, this.bloom, this.colorEnhance, this.grading, this.colorLUT, this.vignette];
         this._builtInEffects.forEach(effect => this.addEffect(effect));
 
         // rendering.sharpness is the sharpening effect's parameter, forwarded to it so that the

@@ -201,6 +201,10 @@ export const meshletRecordPoolWGSL = /* wgsl */ `
         return meshletRecordWord(mref, ${MESHLET_GPU.COUNTS}u) & ${(1 << MESHLET_GPU_COUNT_BITS) - 1}u;
     }
 
+    fn meshletVertexCount(mref : u32) -> u32 {
+        return (meshletRecordWord(mref, ${MESHLET_GPU.COUNTS}u) >> ${MESHLET_GPU_COUNT_BITS}u) & ${(1 << MESHLET_GPU_COUNT_BITS) - 1}u;
+    }
+
     fn meshletFlags(mref : u32) -> u32 {
         return meshletRecordWord(mref, ${MESHLET_GPU.COUNTS}u) >> ${MESHLET_GPU_FLAGS_SHIFT}u;
     }
@@ -426,6 +430,12 @@ export const meshletFetchVertexWGSL = /* wgsl */ `
         vertex : u32,             // page vertex index
         pageSlot : u32            // the meshlet's UV box on a compact page
     };
+
+    // Shadow casters can use a different DAG cut from the receiver. Move each
+    // simplified cluster away from the light by its world-space error bound.
+    fn meshletShadowOffset(v: MeshletVertex) -> f32 {
+        return meshletClusterError(v.mref) * objectData[v.instance].maxScale;
+    }
 
     fn meshletFetchVertex(drawIndex : u32, pageSizeWords : u32) -> MeshletVertex {
         let decoded = meshletDecodeDrawIndex(drawIndex);

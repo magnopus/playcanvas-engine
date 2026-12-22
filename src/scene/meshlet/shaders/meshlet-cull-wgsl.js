@@ -25,7 +25,7 @@ import {
     CULL_FLAG_NO_TEXEL_RATE, CULL_PARAMS, CUT_BUDGET, INDIRECT_DRAW_U32S, MESHLET_BUCKET_OPAQUE,
     MESHLET_CELL_CULL_WORKGROUP, MESHLET_COUNTER, MESHLET_CULL_SLICE, MESHLET_INDEX_WRITE_WORKGROUP,
     MESHLET_INDEX_WRITE_RECORDS, MESHLET_VISIBLE_CELLS_BASE, OBJECT_FLAG_HAS_TANGENTS, OBJECT_FLAG_HAS_COLORS,
-    TEXEL_RATE_PER_MIP
+    SHADOW_PROBE_COUNTER, TEXEL_RATE_PER_MIP
 } from '../constants.js';
 import {
     meshletBucketWGSL, meshletCullParamsWGSL, meshletCullVolumeWGSL, meshletDispatchArgsWGSL, meshletDispatchGroupWGSL,
@@ -119,11 +119,21 @@ export const meshletCullWGSL = /* wgsl */ `
     ${meshletRecordPoolWGSL}
     // (instance, meshlet ref) per meshlet of the cut
     var<storage, read> selectedMeshlets : array<vec2u>;
+    #ifdef MESHLET_SHADOW_BOUNDS
+    ${meshletPageLayoutWGSL}
+    #include "shadowBoundsCS"
+    #endif
+    #ifndef MESHLET_SHADOW_PROBE
     ${meshletRecordsWGSL('read_write')}
+    #endif
 
     ${meshletCullParamsWGSL}
     var<storage, read_write> counters : array<atomic<u32>>;
+    #ifdef MESHLET_SHADOW_RASTER
+    #include "shadowMaskCS"
+    #else
     var<storage, read_write> requests : array<atomic<u32>>;
+    #endif
     var<storage, read_write> visBits : array<atomic<u32>>;
     var hzbTexture : texture_2d<f32>;
 
@@ -149,6 +159,10 @@ export const meshletCullWGSL = /* wgsl */ `
     fn meshletItem(workgroupId : vec3u, localId : vec3u) {
         let selectedIndex = meshletGroupIndex(workgroupId) * ${MESHLET_CULL_SLICE}u + localId.x;
         if (selectedIndex >= min(atomicLoad(&counters[${MESHLET_COUNTER.SELECTED}u]), uniform.recordCapacity)) { return; }
+        #ifdef MESHLET_SHADOW_RASTER
+        // Early cone and volume rejects must not retain the previous batch's mask.
+        shadowMasks[selectedIndex] = vec2u(0u);
+        #endif
         let selected = selectedMeshlets[selectedIndex];
         let instance = selected.x;
         let mref = selected.y;
@@ -165,10 +179,12 @@ export const meshletCullWGSL = /* wgsl */ `
         let localSphere = meshletSphere(mref);
         let radius = localSphere.w * maxScale;
         let center = (worldMatrix * vec4f(localSphere.xyz, 1.0)).xyz;
+        #ifndef MESHLET_SHADOW_PROBE
         if (!meshletInCullVolume(center, radius)) {
             return;
         }
 
+        #endif
         // the primitive's material sets the bucket (see OBJECT_BUCKET_SHIFT)
         let bucket = meshletBucket(objectData[instance].flags);
 
@@ -198,6 +214,62 @@ export const meshletCullWGSL = /* wgsl */ `
             }
         }
 
+        #ifdef MESHLET_SHADOW_PROBE
+        let point = lightPoint(center);
+        #ifdef MESHLET_SHADOW_BOUNDS
+        // Avoid decoding geometry for selected dependencies outside the dirty tiles.
+        if (!meshletInCullVolume(center, radius)) { return; }
+        let bounds = projectedBounds(instance, mref, worldMatrix, primitive);
+        #endif
+        let triangles = meshletTriangleCount(mref);
+        #ifdef MESHLET_SHADOW_RASTER
+        if (triangles == 0u) { return; }
+        var hits = vec2u(0u);
+        #endif
+        var copies = 0u;
+        var scales = 0u;
+        for (var i = 0u; i < uniform.shadowCount; i++) {
+            let tile = uniform.shadowTiles[i];
+            if (touchesTile(point, radius, tile)) {
+                #ifdef MESHLET_SHADOW_BOUNDS
+                if (!boundsTouchTile(bounds, tile)) { continue; }
+                #endif
+                #ifdef MESHLET_SHADOW_RASTER
+                hits[i >> 5u] |= 1u << (i & 31u);
+                atomicAdd(&shadowState[pageRow(i)], 1u);
+                atomicAdd(&shadowState[pageRow(i) + 1u], triangles);
+                #endif
+                copies++;
+                // Each pitch is a power of two. The low five exponent bits distinguish all
+                // eight levels, so repeated tiles at one level share the same bit.
+                scales |= 1u << ((bitcast<u32>(tile.w) >> 23u) & 31u);
+            }
+        }
+        #ifdef MESHLET_SHADOW_RASTER
+        shadowMasks[selectedIndex] = hits;
+        #endif
+        if (copies > 0u && triangles > 0u) {
+            // The probe clears its private pair bits once per batch, across all levels.
+            let pairBit = objectData[instance].firstPairBit + meshletLocalIndex(mref);
+            let mask = 1u << (pairBit & 31u);
+            let first = (atomicOr(&visBits[pairBit >> 5u], mask) & mask) == 0u;
+            #ifdef MESHLET_SPHERE_REFERENCE
+            if (first) {
+                atomicAdd(&counters[${SHADOW_PROBE_COUNTER.SPHERE_TRIANGLES}u], triangles);
+            }
+            atomicAdd(&counters[${SHADOW_PROBE_COUNTER.SPHERE_PER_LEVEL}u], triangles * countOneBits(scales));
+            atomicAdd(&counters[${SHADOW_PROBE_COUNTER.SPHERE_EMITTED}u], triangles * copies);
+            #else
+            if (first) {
+                atomicAdd(&counters[${SHADOW_PROBE_COUNTER.MESHLETS}u], 1u);
+                atomicAdd(&counters[${SHADOW_PROBE_COUNTER.TRIANGLES}u], triangles);
+            }
+            atomicAdd(&counters[${SHADOW_PROBE_COUNTER.COPIES}u], copies);
+            atomicAdd(&counters[${SHADOW_PROBE_COUNTER.PER_LEVEL}u], triangles * countOneBits(scales));
+            atomicAdd(&counters[${SHADOW_PROBE_COUNTER.EMITTED}u], triangles * copies);
+            #endif
+        }
+        #else
         // two-phase occlusion via the persistent visibility bit of this (instance, meshlet)
         // pair. Phase 1 draws what the bit says was visible; phase 2 tests survivors against the
         // HZB built from phase 1's depth, draws only the newly visible remainder and updates the
@@ -270,6 +342,7 @@ export const meshletCullWGSL = /* wgsl */ `
         let baseIndexOffset = meshletBucketBase(bucket) + cursor;
 
         records[recordIndex] = MeshletRecord(instance, mref, baseIndexOffset, bucket);
+        #endif
     }
 `;
 

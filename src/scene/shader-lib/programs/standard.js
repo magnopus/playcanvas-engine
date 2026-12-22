@@ -2,7 +2,7 @@ import { Debug } from '../../../core/debug.js';
 import {
     BLEND_NONE, DITHER_NONE, ditherNames,
     PARALLAX_OFFSET,
-    SHADER_FORWARD,
+    SHADER_FORWARD, SHADER_MOTION,
     SPRITE_RENDERMODE_SLICED, SPRITE_RENDERMODE_TILED,
     instanceLightmapUniformNames,
     parallaxNames
@@ -680,9 +680,11 @@ class ShaderGeneratorStandard extends ShaderGenerator {
                 this._addMapDefines(fDefines, 'light', 'lightmapPS', options, litShader.chunks, textureMapping, options.lightMapEncoding, samplerName);
             }
         } else {
-            // all other passes require only opacity
-            const opacityShadowDither = options.litOptions.opacityShadowDither;
-            if (options.litOptions.alphaTest || opacityShadowDither) {
+            // all other passes require only opacity, which the motion pass also takes from the
+            // blending of the material
+            const { alphaTest, opacityShadowDither, blendType, pass } = options.litOptions;
+            const motionBlend = pass === SHADER_MOTION && blendType !== BLEND_NONE;
+            if (alphaTest || opacityShadowDither || motionBlend) {
                 this._addMapDefines(
                     fDefines,
                     'opacity',

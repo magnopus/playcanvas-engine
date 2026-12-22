@@ -1,3 +1,7 @@
+import { SHADOW_RASTER as R } from '../../../../scene/meshlet/constants.js';
+import { SHADOW_INTERIOR, SHADOW_PITCH } from '../../../../scene/meshlet/meshlet-shadow-cache.js';
+import { virtualLookupWGSL } from '../../../../scene/meshlet/shaders/meshlet-virtual-shadow-wgsl.js';
+
 export default /* wgsl */`
     #include "screenDepthPS"
 
@@ -14,6 +18,11 @@ export default /* wgsl */`
     uniform uFogParams: vec4f;        // x: density, y: height base, z: height falloff, w: max distance
     uniform uFogScatterParams: vec4f; // x: anisotropy, y: step count, z: temporal noise offset, w: shadow intensity
     uniform uFogExtinction: f32;      // scales the absorption without affecting the scattering
+
+    #ifdef FOG_VIRTUAL_SHADOW
+        ${virtualLookupWGSL}
+        uniform uFogVirtual: vec4f;
+    #endif
 
     #ifdef FOG_SHADOWS
         uniform uFogShadowMatrixPalette: array<mat4x4f, 4>;
@@ -109,6 +118,16 @@ export default /* wgsl */`
         var inscatter: vec3f = vec3f(0.0);
         var transmittance: f32 = 1.0;
 
+        #ifdef FOG_VIRTUAL_SHADOW
+            let level = u32(uniform.uFogVirtual.y);
+            let pitch = ${SHADOW_PITCH} * f32(1u << level);
+            let width = ${SHADOW_INTERIOR}.0 * pitch;
+            let eye = vec2f(dot(uniform.uFogCameraPos, uniform.virtualRight), dot(uniform.uFogCameraPos, uniform.virtualUp));
+            let ray = vec2f(dot(rayDir, uniform.virtualRight), dot(rayDir, uniform.virtualUp));
+            var lastTile = vec2f(1e30);
+            var slot = -1;
+        #endif
+
         for (var i: f32 = 0.0; i < stepCount; i += 1.0) {
             let t: f32 = (i + noise) * dt;
             let pos: vec3f = uniform.uFogCameraPos + rayDir * t;
@@ -117,7 +136,24 @@ export default /* wgsl */`
             let density: f32 = uniform.uFogParams.x * exp(-uniform.uFogParams.z * max(pos.y - uniform.uFogParams.y, 0.0));
 
             var shadow: f32 = 1.0;
-            #ifdef FOG_SHADOWS
+            #ifdef FOG_VIRTUAL_SHADOW
+                if (t <= uniform.uFogVirtual.x) {
+                    let xy = eye + t * ray;
+                    let tile = floor(xy / width);
+                    // Validate the mapping once per crossed page, then one load per step.
+                    if (any(tile != lastTile)) {
+                        slot = virtualSlot(tile, level);
+                        lastTile = tile;
+                    }
+                    if (slot >= 0) {
+                        let offset = (xy - (tile + 0.5) * width) * vec2f(1.0, -1.0) / pitch;
+                        let texel = virtualTileOrigin(u32(slot)) + vec2i(floor(offset + ${R.TILE / 2}.0));
+                        let blocker = textureLoad(virtualDepth, texel, 0).x;
+                        let z = -dot(pos, uniform.uFogLightDir);
+                        shadow = mix(1.0, step(z, blocker), uniform.uFogScatterParams.w);
+                    }
+                }
+            #elif defined(FOG_SHADOWS)
                 shadow = mix(1.0, sampleFogShadow(pos, t * rayDot), uniform.uFogScatterParams.w);
             #endif
 

@@ -6,6 +6,7 @@ import { RenderPassShaderQuad } from '../../../../scene/graphics/render-pass-sha
 import { ShaderUtils } from '../../../../scene/shader-lib/shader-utils.js';
 
 /**
+ * @import { MeshletShadowDemand } from '../../../../scene/meshlet/meshlet-shadow-demand.js'
  * @import { Light, LightRenderData } from '../../../../scene/light.js'
  */
 
@@ -25,6 +26,9 @@ const _boundsCascadeDistances = new Float32Array([1e30, 1e30, 1e30, 1e30]);
 class RenderPassVolumetricFog extends RenderPassShaderQuad {
     /** @type {Light|null} */
     light = null;
+
+    /** @type {MeshletShadowDemand|null} */
+    virtualDemand = null;
 
     shadowsEnabled = false;
 
@@ -80,6 +84,11 @@ class RenderPassVolumetricFog extends RenderPassShaderQuad {
         this.fogParamsId = scope.resolve('uFogParams');
         this.scatterParamsId = scope.resolve('uFogScatterParams');
         this.extinctionId = scope.resolve('uFogExtinction');
+        this.virtualDepthId = scope.resolve('virtualDepth');
+        this.virtualSettingsId = scope.resolve('virtualSettings');
+        this.virtualRightId = scope.resolve('virtualRight');
+        this.virtualUpId = scope.resolve('virtualUp');
+        this.virtualFogId = scope.resolve('uFogVirtual');
         this.shadowMapId = scope.resolve('uFogShadowMap');
         this.shadowMatrixPaletteId = scope.resolve('uFogShadowMatrixPalette[0]');
         this.shadowCascadeDistancesId = scope.resolve('uFogShadowCascadeDistances');
@@ -113,12 +122,13 @@ class RenderPassVolumetricFog extends RenderPassShaderQuad {
         const vsm32 = vsm && shadowType === SHADOW_VSM_32F;
 
         const depthKey = ShaderUtils.getScreenDepthChunkKey(this.cameraComponent.shaderParams);
-        const key = `${shadows}-${pcf}-${vsm}-${vsm32}${depthKey}`;
+        const key = `${!!this.virtualDemand}-${shadows}-${pcf}-${vsm}-${vsm32}${depthKey}`;
         if (this._variantKey !== key) {
             this._variantKey = key;
 
             const defines = new Map();
             ShaderUtils.addScreenDepthChunkDefines(this.cameraComponent.shaderParams, defines);
+            if (this.virtualDemand) defines.set('FOG_VIRTUAL_SHADOW', '');
             if (shadows) defines.set('FOG_SHADOWS', '');
             if (pcf) defines.set('FOG_SHADOW_PCF', '');
             if (vsm) defines.set('FOG_SHADOW_VSM', '');
@@ -184,7 +194,16 @@ class RenderPassVolumetricFog extends RenderPassShaderQuad {
         this.lightDirId.setValue(this._lightDir);
         this.lightColorId.setValue(this._lightColor);
 
-        if (this.shadowsEnabled && light && this.lightRenderData) {
+        const demand = this.virtualDemand;
+        const probe = demand?.casters;
+        const virtual = probe?.virtual;
+        if (virtual) {
+            this.virtualDepthId.setValue(virtual.atlas);
+            this.virtualSettingsId.setValue(virtual.settings);
+            this.virtualRightId.setValue(probe.right);
+            this.virtualUpId.setValue(probe.up);
+            this.virtualFogId.setValue(demand.fogParams);
+        } else if (this.shadowsEnabled && light && this.lightRenderData) {
             const lightRenderData = this.lightRenderData;
             const biases = light._getUniformBiasValues(lightRenderData);
 

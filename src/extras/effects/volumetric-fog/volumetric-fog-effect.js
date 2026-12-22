@@ -15,7 +15,8 @@ import { FramePassVolumetricFog } from './passes/frame-pass-volumetric-fog.js';
 
 /**
  * The volumetric fog effect, a raymarched height fog lit by a directional light. The fog samples
- * the light's cascaded shadow map along each view ray, forming visible shafts of light. The
+ * the light's shadow map along each view ray, forming visible shafts of light. On WebGPU, a
+ * matching meshlet camera and sun share their virtual shadow atlas with the fog. The
  * raymarch runs at a reduced resolution and is blended into the scene before TAA, so when TAA is
  * enabled, its noise is temporally resolved to a smooth result. Optionally the clustered omni and
  * spot lights scatter light in the fog as well, see {@link VolumetricFogEffect#localOmniLights}

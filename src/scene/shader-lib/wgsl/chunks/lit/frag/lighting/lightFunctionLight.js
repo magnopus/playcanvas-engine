@@ -21,6 +21,11 @@ fn evaluateLight{i}(
 
         dLightDirNormW = uniform.light{i}_direction;
         dAtten = 1.0;
+        #ifdef MESHLET_VIRTUAL_SHADOW
+            if (dot(uniform.light{i}_direction, uniform.virtualDirection) > 0.99999) {
+                dAtten = virtualShadow(vPositionW, 1.0 / pcPosition.w);
+            }
+        #endif
 
     #else // omni or spot light
 
@@ -142,7 +147,7 @@ fn evaluateLight{i}(
         #ifdef LIGHT{i}_SHADOW_CASCADE_BLEND
             // Fade to fully lit at the shadow distance without sampling another cascade.
             let shadowDistance: f32 = uniform.light{i}_shadowCascadeDistances.w;
-            let shadowFade: f32 = smoothstep(uniform.light{i}_shadowCascadeBlend * shadowDistance, shadowDistance, 1.0 / pcPosition.w);
+            let shadowFade: f32 = smoothstep(uniform.light{i}_shadowCascadeBlend * shadowDistance, shadowDistance, dViewDepth);
             shadow = mix(shadow, 1.0, shadowFade);
         #endif
 

@@ -21,7 +21,7 @@
  *   --regions <list>    Only load these regions (a faster, shorter smoke test; the route still
  *                       covers the whole island).
  *   --cache             Keep fetched bytes in the OPFS cache, as `?cache=1` (a warm run).
- *   --shadows           Sun casts four 2048 px cascades (shadowDistance 1500), meshlets included.
+ *   --shadows           Enable virtual sun shadows (also on by default).
  *   --headless          Run without a window. Frame pacing differs from a real window.
  *   --engine <type>     dev (default: engine source, with debug checks), prf, rel or dbg: serve that
  *                       build from build/playcanvas.<type>.mjs (run `npm run build:<type>:esm`

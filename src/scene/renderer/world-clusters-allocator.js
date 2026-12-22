@@ -3,8 +3,16 @@ import { WorldClusters } from '../lighting/world-clusters.js';
 
 /**
  * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
- * @import { LayerRenderStep } from './layer-render-step.js'
+ * @import { Layer } from '../layer.js'
+ * @import { MeshInstance } from '../mesh-instance.js'
  * @import { LightingParams } from '../lighting/lighting-params.js'
+ */
+
+/**
+ * @typedef {object} ClusterStep
+ * @property {Layer} layer - Source of the light set.
+ * @property {WorldClusters|null} lightClusters - Assigned during upload.
+ * @property {MeshInstance[]} [meshInstances] - Draws supplied independently of the layer.
  */
 
 /**
@@ -32,7 +40,7 @@ class WorldClustersAllocator {
      * Layer render steps with all unique light clusters. The key is the hash of lights on a layer,
      * the value is a layer render step with unique light clusters.
      *
-     * @type {Map<number, LayerRenderStep>}
+     * @type {Map<number, ClusterStep>}
      */
     _clusters = new Map();
 
@@ -49,7 +57,7 @@ class WorldClustersAllocator {
      * Layer render steps that requested a cluster this frame, resolved together in
      * {@link WorldClustersAllocator#upload} (after culling).
      *
-     * @type {LayerRenderStep[]}
+     * @type {ClusterStep[]}
      */
     _requestedSteps = [];
 
@@ -130,7 +138,7 @@ class WorldClustersAllocator {
      * de-duplication and assignment are all resolved later in {@link WorldClustersAllocator#upload},
      * so they observe the final layer state after any culling callbacks.
      *
-     * @param {LayerRenderStep} step - The layer render step that may need a cluster.
+     * @param {ClusterStep} step - The layer render step that may need a cluster.
      */
     request(step) {
         this._requestedSteps.push(step);
@@ -165,9 +173,9 @@ class WorldClustersAllocator {
             const step = steps[i];
             step.lightClusters = null;
 
-            // if the layer has lights used by clusters, and meshes
+            // Meshlet steps borrow the light set but keep their draws outside the layer.
             const layer = step.layer;
-            if (layer.hasClusteredLights && layer.meshInstances.length) {
+            if (layer.hasClusteredLights && (step.meshInstances ?? layer.meshInstances).length) {
 
                 // use existing clusters if the lights on the layer are the same
                 const hash = layer.getLightIdHash();

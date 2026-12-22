@@ -42,22 +42,65 @@ remaining render geometry (the parser leaves streamed placeholders out of it).
 
 ## What is committed
 
-Only the bunny (`bunny-v2.glb` + `bunny-v2_meshlets/`) is committed. It is used by
-`meshlet-basic` and `meshlet-inspect`, which work from a fresh clone. Every other example needs a
-local bake, ignored by git (see the root `.gitignore`).
+The bunny and water park bakes ship with the examples. The other datasets need local
+bakes, ignored by git (see the root `.gitignore`).
 
 | Example | Bake |
 | --- | --- |
 | `meshlet-basic` | bunny; `?asset=magoffice` loads a local `magoffice_streamed.glb` bake |
 | `meshlet-inspect` | bunny |
+| `meshlet-waterpark` | `waterpark.glb`, see [Tidal](#tidal) |
 | `meshlet-streaming` | `bistro-v2.glb`, see [Bistro](#bistro) |
 | `meshlet-caldera` | `caldera/`, see [Caldera](#caldera) |
 | `meshlet-jungle` | `jungle/`, see [JungleRuins](#jungleruins) |
 | `meshlet-zorah` | `zorah/`, see [Zorah](#zorah) |
 
-All but `meshlet-basic` and `meshlet-inspect` are hidden from the production sidebar, and
+All but `meshlet-basic`, `meshlet-inspect` and `meshlet-waterpark` are hidden from the production sidebar, and
 `meshlet-streaming` from the development one too; they remain available at their direct URLs,
 for example `/iframe/graphics_meshlet-caldera.html?deviceType=webgpu`.
+
+## Tidal
+
+Open `/iframe/graphics_meshlet-waterpark.html?deviceType=webgpu` in the examples server.
+Right-drag and use WASD to fly. Keys 1–5 select the basin, lifeguard stand, slide platform,
+wet deck and gallery. Press G to compare the probe volume with uniform environment lighting.
+Use `&view=5` to open the gallery, `&gi=0` to start without probes, `&reflections=0` to disable
+the box-projected reflections, `&water=0` to drain the pool or `&fog=0` to disable scattering.
+
+Tidal requests HDR canvas output on compatible displays and uses ACES on SDR displays.
+Append `&hdr=0` to force SDR. The camcorder effect adds camera motion blur with a one-frame
+shutter, radial chromatic aberration and grain at 25 Hz. Set `&motion=0.5` for a shorter exposure
+or `&motion=1.5` for longer trails. The range is 0–2, with 1 as the default. Use `&motion=0`
+to disable blur, `&fringe=0` to disable colour separation, or `&tape=0` to disable all three.
+
+After TAA, a compute pass reprojects opaque depth to get camera motion in pixels and finds
+the longest vector per 16 × 16 tile. A second dispatch searches neighbouring tiles. During
+composition the filter uses both local and nearby motion to blur across silhouettes. The
+maximum radius is 16 pixels. Ripples and reflections have no independent velocity.
+Disabling motion skips both dispatches and the allocation of their textures.
+
+The main and reflected views share the streamed hall. Temporal PCSS and volumetric lighting
+use a single virtual shadow atlas. The sun casts no conventional shadows at runtime.
+The 20 × 9 × 34 probe grid stores two bounces of indirect lighting, including colour from the
+slides and fluorescent fixtures. The separate box-projected reflection atlas captures the hall
+without the rides because its centre lies against the spiral slide. Only the water has a live
+planar reflection. The baked lighting stays fixed when experimenting with sun angles such as
+`&pitch=39&yaw=-110`.
+
+The geometry, glaze normals, roughness and colour textures are procedural. To regenerate them
+from the engine root, install the examples dependencies and glTF Transform CLI, build the
+plugin as described below and make `basisu` available on PATH. For the last step, start the
+examples dev server on localhost:5555 and use a machine with Chrome and WebGPU. The bake
+uses the unstripped source GLB so each capture sees the complete geometry.
+
+```sh
+node examples/utils/waterpark/build.mjs /tmp/tidal.glb
+gltf-transform weld /tmp/tidal.glb /tmp/tidal-welded.glb
+gltf-transform streamed-meshlets /tmp/tidal-welded.glb examples/assets/meshlets/waterpark.glb \
+    --generate-tangents --strip-source-geometry --format ktx2 --fallback-size 0 \
+    --config ../gltf-tools/gltf-tools-plugin.js
+node examples/utils/waterpark/bake-lighting.mjs /tmp/tidal-welded.glb
+```
 
 ## Bistro
 

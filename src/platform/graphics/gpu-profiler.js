@@ -61,6 +61,15 @@ class GpuProfiler {
     _passTimings = new Map();
 
     /**
+     * Optional benchmark observer for every resolved frame, including multiple reports
+     * between animation frames. The map is borrowed and reused by the next report.
+     *
+     * @type {((version: number, timings: ReadonlyMap<string, number>) => void)|null}
+     * @ignore
+     */
+    onReport = null;
+
+    /**
      * The timed passes of the frame the latest timings describe, in the order they ran: their
      * names, as {@link passTimings} names them, and their timings, passes sharing a name kept
      * apart. Rewritten in place as timings arrive, so a frame makes no garbage.
@@ -262,6 +271,8 @@ class GpuProfiler {
                 names.length = allocations.length;
                 times.length = allocations.length;
             }
+
+            this.onReport?.(renderVersion, this._passTimings);
 
             // log out timings
             if (Tracing.get(TRACEID_GPU_TIMINGS)) {

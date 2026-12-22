@@ -13,6 +13,8 @@ import {
     SPECOCC_AO
 } from '../../../src/scene/constants.js';
 import { LightList } from '../../../src/scene/lighting/light-list.js';
+import { LitMaterialOptionsBuilder } from '../../../src/scene/materials/lit-material-options-builder.js';
+import { LitMaterial } from '../../../src/scene/materials/lit-material.js';
 import { Material } from '../../../src/scene/materials/material.js';
 import { StandardMaterialOptions } from '../../../src/scene/materials/standard-material-options.js';
 import { StandardMaterialValidator } from '../../../src/scene/materials/standard-material-validator.js';
@@ -1120,6 +1122,24 @@ describe('StandardMaterial', function () {
             material.updateUniforms(null, scene);
             expect(material.getParameter('texture_envAtlas')).to.be.undefined;
             expect(material.getParameter('texture_cubeMap')).to.be.undefined;
+        });
+
+        it('binds a standalone scene skybox for both standard and probe capture materials', function () {
+            const sky = { ...scene, envAtlas: null };
+            const options = new StandardMaterialOptions();
+            const lit = options.litOptions;
+            const material = new StandardMaterial();
+            material.shaderOptBuilder.updateRef(options, sky, cameraShaderParams, material, 0, SHADER_FORWARD, noLights);
+            expect(lit.reflectionSource).to.equal(REFLECTIONSRC_CUBEMAP);
+            expect(lit.useSceneEnv).to.equal(true);
+
+            const capture = new LitMaterial();
+            lit.useSceneEnv = false;
+            LitMaterialOptionsBuilder.updateEnvOptions(lit, capture, sky, cameraShaderParams);
+            expect(lit.useSceneEnv).to.equal(true);
+            capture.useSkybox = false;
+            LitMaterialOptionsBuilder.updateEnvOptions(lit, capture, scene, cameraShaderParams);
+            expect(lit.useSceneEnv).to.equal(false);
         });
 
         it('uses the scene environment only when the material has none', function () {

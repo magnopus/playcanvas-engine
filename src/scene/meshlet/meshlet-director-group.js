@@ -19,6 +19,7 @@ import { MAX_CONCURRENT_FETCHES, MeshletFetchScheduler } from './streaming/meshl
  * @import { LayerComposition } from '../composition/layer-composition.js'
  * @import { MeshInstance } from '../mesh-instance.js'
  * @import { MeshletTranscodeFn } from './textures/meshlet-ktx2.js'
+ * @import { MeshletShadowDemand } from './meshlet-shadow-demand.js'
  * @import { MeshletView } from './meshlet-view.js'
  * @import { RenderTarget } from '../../platform/graphics/render-target.js'
  */
@@ -147,6 +148,9 @@ class MeshletDirectorGroup {
     /** @type {MeshletFetchScheduler} */
     fetchScheduler = new MeshletFetchScheduler();
 
+    /** @type {MeshletShadowDemand|null} - Optional shadow pass installed before CameraFrame setup. */
+    shadowDemand = null;
+
     /** @type {MeshletCullShaders} */
     cullShaders;
 
@@ -198,6 +202,7 @@ class MeshletDirectorGroup {
         this.directors = [];
         this._cameras.forEach(c => c.destroy());
         this._cameras.clear();
+        this.shadowDemand?.destroy();
         this.fetchScheduler.clear();
         this.cullShaders.destroy();
     }
@@ -538,6 +543,7 @@ class MeshletDirectorGroup {
             for (const cameraComponent of director.views.keys()) this._cameraState(cameraComponent);
         }
 
+        this.shadowDemand?.casters?.dispatch(this.directors);
         this._cameras.forEach((state, cameraComponent) => {
             state.passesAdded = false;
             state.gather(this.directors, cameraComponent);
@@ -603,6 +609,7 @@ class MeshletDirectorGroup {
      * @returns {boolean} True when the frame should render the scene depth.
      */
     wantsSceneDepth(cameraComponent) {
+        if (this.shadowDemand && this.shadowDemand.camera === cameraComponent.camera) return true;
         return this.directors.some(d => d.wantsSceneDepth(cameraComponent));
     }
 
@@ -680,6 +687,7 @@ class MeshletDirectorGroup {
             state.drawPass2.setup(cameraComponent, renderTarget, lightLayer);
             middle.push(state.hzb.mip0Pass, state.hzbMipsPass, state.cullPhase2Pass, state.drawPass2);
         }
+        if (this.shadowDemand && this.shadowDemand.camera === camera) middle.push(this.shadowDemand);
         // the render-action path is not going to run for this camera
         state.passesAdded = true;
         return { before: [state.drawPass1], middle };

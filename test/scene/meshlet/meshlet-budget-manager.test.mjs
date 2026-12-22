@@ -99,6 +99,61 @@ describe('MeshletBudgetManager', function () {
         expect(manager.checkFeasible(2, 0, 2), 'the streak restarts after a report').to.equal(false);
     });
 
+    it('adapts dense faces independently within the share left by the camera', function () {
+        const manager = new MeshletBudgetManager();
+        const view = demand => ({
+            demand,
+            growTo: 1.6,
+            light: { _shadowResolution: 16 },
+            indexDemand() {
+                return this.demand;
+            },
+            indexPressure() {
+                return this.demand / this.indexShare;
+            }
+        });
+        const camera = view(4000);
+        const dense = view(2000);
+        const sparse = view(100);
+        const cameras = new Map([[{}, camera]]);
+        const distribute = () => manager.distributeIndexBudget(24000, cameras, [dense, sparse], null);
+        distribute();
+        expect(dense.indexShare).to.equal(3200);
+        expect(sparse.indexShare).to.equal(2048);
+        dense.demand = 30000;
+        distribute();
+        expect(camera.indexShare).to.equal(8000);
+        expect(camera.indexShare + dense.indexShare + sparse.indexShare).to.be.at.most(24000);
+        expect(manager.shadowIndexRatio).to.be.above(1);
+        dense.demand = 100;
+        distribute();
+        expect(dense.indexShare).to.equal(2048);
+    });
+
+    it('budgets a point face against the actual atlas as it is assigned and resized', function () {
+        const manager = new MeshletBudgetManager();
+        const camera = { renderTarget: null };
+        const face = {
+            light: { _shadowResolution: 1024 },
+            renderData: { shadowCamera: camera, shadowViewport: { z: 1 / 6, w: 1 / 6 } },
+            indexShare: 0,
+            indexDemand: () => 800000,
+            indexPressure() {
+                return this.indexDemand() / this.indexShare;
+            }
+        };
+        const distribute = () => manager.distributeIndexBudget(4000000, new Map(), [face], 8);
+        distribute();
+        expect(face.indexShare).to.equal(Math.floor(1024 * 1024 * 8 / 36));
+        camera.renderTarget = { width: 2048, height: 2048 };
+        distribute();
+        expect(face.indexShare).to.equal(Math.floor(2048 * 2048 * 8 / 36));
+        expect(manager.shadowIndexRatio).to.be.below(1);
+        camera.renderTarget = { width: 2048, height: 1024 };
+        distribute();
+        expect(face.indexShare).to.equal(Math.floor(2048 * 1024 * 8 / 36));
+    });
+
     it('caps a shadow face\'s index share at its texels', function () {
         const manager = new MeshletBudgetManager();
         const view = (demand, extra = {}) => ({

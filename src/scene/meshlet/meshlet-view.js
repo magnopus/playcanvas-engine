@@ -5,7 +5,7 @@ import { IndexBuffer } from '../../platform/graphics/index-buffer.js';
 import { StorageBuffer } from '../../platform/graphics/storage-buffer.js';
 import { WebgpuReadbackPool } from '../../platform/graphics/webgpu/webgpu-readback-pool.js';
 import {
-    claimWordCount, MESHLET_BUCKET_COUNT, MESHLET_COUNTER, MESHLET_COUNTER_U32S, MESHLET_VISIBLE_CELLS_BASE, RECORD_U32S, ROOT_LIST_U32S
+    claimWordCount, CUT_BUDGET, MESHLET_BUCKET_COUNT, MESHLET_COUNTER, MESHLET_COUNTER_U32S, MESHLET_VISIBLE_CELLS_BASE, RECORD_U32S, ROOT_LIST_U32S
 } from './constants.js';
 import { GraphNode } from '../graph-node.js';
 import { Mesh } from '../mesh.js';
@@ -135,6 +135,9 @@ class MeshletView {
 
     /** @type {StorageBuffer|null} - the persistent visibility bits, or the world's placeholder. */
     visBitsBuffer = null;
+
+    /** @type {StorageBuffer|null} - Independent pair claims for the sphere reference cut. */
+    sphereBitsBuffer = null;
 
     /** @type {number} - records {@link recordsBuffer} holds. */
     recordCapacity = 0;
@@ -333,13 +336,15 @@ class MeshletView {
         this.selectedMeshletsBuffer = new StorageBuffer(device, Math.max(this.recordCapacity * 8, 16), BUFFERUSAGE_COPY_DST);
         // used indices per bucket, used records, rejected record demand, admitted roots' queue entries
         // the queued cut's task queue (see MeshletCuller#queueCut), demand-grown like the records
-        this.cutQueueCapacity = Math.min(CUT_QUEUE_INITIAL, this.cutQueueCeiling);
+        // The diagnostic has no draw-driven buffer growth. Allow up to 4 MiB of scratch
+        // queue so a camera cut can be measured without waiting for the next frame.
+        this.cutQueueCapacity = Math.min(cullShaders?.countOnly ? 1 << 19 : CUT_QUEUE_INITIAL, this.cutQueueCeiling);
         this.cutQueueBuffer = new StorageBuffer(device, this.cutQueueCapacity * 8, BUFFERUSAGE_COPY_DST);
         // persistent visibility bits for two-phase occlusion (never cleared - phase 2 maintains
         // them), carried across a rebuild for the unchanged-placement prefix (see
-        // MeshletRebuildCarry). A single-phase view never touches them and binds the world's
-        // placeholder (see MeshletWorld#dummyBits).
-        if (singlePhase) {
+        // MeshletRebuildCarry). A caster probe uses a private bitset to deduplicate pairs
+        // across independent cuts. Ordinary single-phase shadows use the placeholder.
+        if (singlePhase && !cullShaders?.countOnly) {
             this.visBitsBuffer = world.dummyBits;
             this._ownsVisBits = false;
         } else {
@@ -350,6 +355,17 @@ class MeshletView {
                 const words = Math.min(visCarry.words, visWords, Math.floor(visCarry.buffer.byteSize / BYTES_PER_WORD));
                 this.visBitsBuffer.copy(visCarry.buffer, 0, 0, words * BYTES_PER_WORD);
             }
+        }
+
+        // A shadow probe stops at the selected cut. It has no draws, index buffer or draw
+        // records. Only its selection and queue capacities can constrain the traversal.
+        if (cullShaders?.countOnly) {
+            if (cullShaders.sphereReference) {
+                this.sphereBitsBuffer = new StorageBuffer(device, visWords * BYTES_PER_WORD, BUFFERUSAGE_COPY_DST);
+            }
+            this.indexCapacity = world.indexWorst.slice();
+            this.culler = new MeshletCuller(device, world, this, cullShaders);
+            return;
         }
 
         // this view's slice of the demand-grown draw index space (carried across a rebuild,
@@ -459,6 +475,8 @@ class MeshletView {
         if (this._ownsVisBits) {
             this.visBitsBuffer?.destroy();
         }
+        this.sphereBitsBuffer?.destroy();
+        this.sphereBitsBuffer = null;
         this.visBitsBuffer = null;
         // the shared mesh owns the index buffer - the last mesh instance destroy releases both
         this.meshInstances.forEach(mi => mi.destroy());
@@ -707,7 +725,10 @@ class MeshletView {
             // Rejected roots count as demand on the GPU, so an initially small buffer grows to
             // the full visible root set within its budget.
             const demand = this._demand;
-            for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) demand.indices[b] = data[MESHLET_COUNTER.DEMAND_BASE + b];
+            for (let b = 0; b < MESHLET_BUCKET_COUNT; b++) {
+                const indices = data[MESHLET_COUNTER.DEMAND_BASE + b];
+                demand.indices[b] = this.singlePhase ? Math.max(indices, data[CUT_BUDGET.OVERFLOW_BASE + b]) : indices;
+            }
             demand.records = data[MESHLET_COUNTER.RECORD_DEMAND];
             // what root admission could not reserve is demand too, or a queue too small for the
             // roots would never grow

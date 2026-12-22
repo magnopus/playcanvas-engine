@@ -3,6 +3,7 @@ import { DeviceCache } from '../platform/graphics/device-cache.js';
 import {
     // magnopus patched - SHADER_NORMAL_PICK
     SHADER_FORWARD, SHADER_PICK, SHADER_SHADOW, SHADER_PREPASS, SHADER_DEPTH_PICK, SHADER_NORMAL_PICK,
+    SHADER_MOTION,
     LIGHTTYPE_DIRECTIONAL, LIGHTTYPE_SPOT, lightTypeNames, shadowTypeInfo
 } from './constants.js';
 
@@ -136,6 +137,7 @@ class ShaderPass {
         add('pick', SHADER_PICK);
         add('depth_pick', SHADER_DEPTH_PICK);
         add('normal_pick', SHADER_NORMAL_PICK);
+        add('motion', SHADER_MOTION);
     }
 
     /**

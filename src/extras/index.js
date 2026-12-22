@@ -27,6 +27,11 @@ export { Grid } from './grid/grid.js';
 // VOXELS
 export * from './voxel/voxel-occupancy.js';
 
+// PROBE VOLUMES
+export { PROBESOURCE_GBUFFER, PROBESOURCE_SCENE } from './probe-volume/constants.js';
+export { ProbeVolume } from './probe-volume/probe-volume.js';
+export { ProbeVolumeBaker } from './probe-volume/probe-volume-baker.js';
+
 // EXPORTERS
 export { UsdzExporter } from './exporters/usdz-exporter.js';
 export { GltfExporter } from './exporters/gltf-exporter.js';
@@ -60,6 +65,7 @@ export { FringingEffect } from './effects/fringing/fringing-effect.js';
 export { GradingEffect } from './effects/grading/grading-effect.js';
 export { LensFlare } from './effects/lens-flare/lens-flare.js';
 export { LensFlareEffect } from './effects/lens-flare/lens-flare-effect.js';
+export { MotionBlurEffect } from './effects/motion-blur/motion-blur-effect.js';
 export { SmaaEffect } from './effects/smaa/smaa-effect.js';
 export { SsaoEffect } from './effects/ssao/ssao-effect.js';
 export { TaaEffect } from './effects/taa/taa-effect.js';

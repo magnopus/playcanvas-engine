@@ -47,6 +47,7 @@ import {
     Keyboard,
     LightComponentSystem,
     MeshletComponentSystem,
+    MeshletShadowDemand,
     OpfsByteStore,
     Mouse,
     PIXELFORMAT_RGBA8,
@@ -55,10 +56,8 @@ import {
     RenderComponentSystem,
     RESOLUTION_AUTO,
     SSAOTYPE_COMBINE,
-    BoundingBox,
-    SHADOWUPDATE_REALTIME,
-    SHADOWUPDATE_THISFRAME,
     SSAOTYPE_NONE,
+    SHADOW_PCSS_32F,
     ScriptComponentSystem,
     TEXTURELOCK_READ,
     TEXTURETYPE_RGBE,
@@ -493,45 +492,26 @@ for (const entry of scene.entities) {
     parent.addChild(entities.get(entry.id));
 }
 
-// The scene's extent from the manifest, leaving out the kilometre-wide background terrain. The
-// static shadow covers exactly this box, so it is one fixed map whatever the camera does.
-const sceneBounds = new BoundingBox();
-let anyBounds = false;
-for (const entry of scene.entities) {
-    const { min, max } = entry.bounds ?? {};
-    if (!min || Math.max(max[0] - min[0], max[2] - min[2]) > 500) continue;
-    const box = new BoundingBox(
-        new Vec3((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2),
-        new Vec3((max[0] - min[0]) / 2, (max[1] - min[1]) / 2, (max[2] - min[2]) / 2)
-    );
-    if (anyBounds) sceneBounds.add(box);
-    else sceneBounds.copy(box);
-    anyBounds = true;
-}
-
-// The sun: the key light. Its shadows carry most of the look on untextured geometry. By
-// default they are one 8k map fitted to the scene bounds and rendered once, then again only when
-// streaming changes what the meshlets cast (see MeshletShadowRenderer): nothing about it follows
-// the camera, so there is nothing to swim or flicker as it moves. The realtime alternative is four
-// camera-fitted cascades.
+// Virtual pages supply the sun's visibility, without a static map or cascades.
 const sun = new Entity('Sun');
 sun.addComponent('light', {
     type: 'directional',
     color: SUN.color,
     intensity: (SUN.irradiance / Math.PI) * HDRI.intensity,
-    castShadows: true,
-    numCascades: 1,
-    shadowResolution: 8192,
-    shadowDistance: 300,
-    shadowBias: 0.2,
-    normalOffsetBias: 0.05,
-    shadowBounds: anyBounds ? sceneBounds : null,
-    shadowUpdateMode: SHADOWUPDATE_THISFRAME
+    castShadows: false
 });
 // a directional light shines down its local -Y, so +Y points at the sun
 sun.setRotation(sun.getRotation().setFromDirections(Vec3.UP, SUN.toSun));
 app.root.addChild(sun);
-app.systems.meshlet.shadows = true;
+const sunLight = sun.light;
+if (params.get('pcss') === '1') {
+    sunLight.shadowType = SHADOW_PCSS_32F;
+    // Angular radius of the sun in radians for linear contact hardening.
+    sunLight.penumbraSize = Math.max(0, Number(params.get('penumbra') ?? 0.00465) || 0);
+    sunLight.penumbraFalloff = Math.max(1, Number(params.get('falloff')) || 1);
+    sunLight.shadowBlockerSamples = Math.min(64, Math.max(0, Number(params.get('blockers') ?? 16) | 0));
+    sunLight.shadowSamples = Math.min(64, Math.max(1, Number(params.get('samples') ?? 16) | 0));
+}
 
 const camera = new Entity('Camera');
 camera.addComponent('camera', {
@@ -566,6 +546,29 @@ if (params.get('view') === 'start') {
 
 // CameraFrame supplies the scene-depth attachment the two-phase occlusion reads, and the
 // compose-pass effects that stand in for the missing material detail.
+// Virtual lighting is the default. Explicit diagnostic modes isolate the earlier passes.
+const casterMode = params.get('shadowCasters');
+const diagnostic = casterMode === 'levels' || casterMode === 'compare' || casterMode === 'bounds' || casterMode === 'levelBounds' ||
+    casterMode === 'raster' || casterMode === 'rasterSphere'
+    ? casterMode : casterMode === '1';
+const probeCasters = diagnostic || (params.get('shadowDemand') === '1' ? false : 'virtual');
+const shadowDemand = (probeCasters || params.get('shadowDemand') === '1') && device.isWebGPU
+    ? new MeshletShadowDemand(
+        device, camera.camera.camera, sunLight.light, Number(params.get('shadowdist')) || 0,
+        params.get('shadowSlots') === '192' ? 192 : 512,
+        params.get('shadowUpdates') === '64' ? 64 : 32,
+        params.get('shadowPitch') === '2' ? 2 : 1,
+        probeCasters
+    )
+    : null;
+if (shadowDemand) {
+    app.systems.meshlet.group.shadowDemand = shadowDemand;
+    if (shadowDemand.casters?.virtual) {
+        shadowDemand.casters.virtual.enabled = params.get('shadows') !== '0';
+        shadowDemand.casters.virtual.temporal = params.get('pcssTemporal') === '1';
+    }
+}
+
 const cameraFrame = new CameraFrame(app, camera.camera);
 cameraFrame.rendering.samples = 1;
 // an HDR canvas takes the scene values as they are, tone mapping would clip them
@@ -632,8 +635,7 @@ data.set('data', {
     threshold: Number(params.get('threshold')) || 1,
     sunIntensity: sun.light.intensity,
     skyIntensity: app.scene.skyboxIntensity,
-    shadows: true,
-    staticShadows: true,
+    shadows: params.get('shadows') !== '0',
     ssao: ssaoOn,
     ssaoRadius: SSAO.radius,
     ssaoIntensity: SSAO.intensity,
@@ -660,22 +662,9 @@ data.on('data.sunIntensity:set', (/** @type {number} */ value) => {
 data.on('data.skyIntensity:set', (/** @type {number} */ value) => {
     app.scene.skyboxIntensity = value;
 });
-// Static: one 8k map fitted to the scene, cached. Realtime: four cascades fitted to the camera,
-// the far two on alternate frames.
-const setShadowMode = (/** @type {boolean} */ isStatic) => {
-    const light = sun.light;
-    light.shadowResolution = isStatic ? 8192 : 2048;
-    light.numCascades = isStatic ? 1 : 4;
-    light.cascadeUpdateIntervals = isStatic ? null : [1, 1, 2, 2];
-    light.shadowBounds = isStatic && anyBounds ? sceneBounds : null;
-    light.shadowUpdateMode = isStatic ? SHADOWUPDATE_THISFRAME : SHADOWUPDATE_REALTIME;
-};
 data.on('data.shadows:set', (/** @type {boolean} */ value) => {
-    app.systems.meshlet.shadows = value;
-    sun.light.castShadows = value;
-    if (value) setShadowMode(data.get('data.staticShadows'));
+    if (shadowDemand?.casters?.virtual) shadowDemand.casters.virtual.enabled = value;
 });
-data.on('data.staticShadows:set', setShadowMode);
 data.on('data.ssao:set', (/** @type {boolean} */ value) => {
     cameraFrame.ssao.type = value ? SSAOTYPE_COMBINE : SSAOTYPE_NONE;
     cameraFrame.update();
@@ -790,10 +779,11 @@ app.on('update', () => {
         `${count(budget.resident)} of ${count(budget.slots)} resident, ${budget.missing} missing, ` +
             `${budget.rootShortfall} root short`
     );
+    const shadowStats = shadowDemand ? ` | ${shadowDemand.label}` : '';
     data.set(
         'data.stats',
         `${count(budget.drawn)} meshlets drawn, ${count(budget.candidates)} instances in view ` +
-            `(${count(budget.subpixel)} too small), ${budget.worlds} worlds`
+            `(${count(budget.subpixel)} too small), ${budget.worlds} worlds${shadowStats}`
     );
 });
 

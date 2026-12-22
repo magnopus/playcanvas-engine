@@ -71,6 +71,17 @@ describe('GpuProfiler frame timing', function () {
         expect(profiler.passTimingsInOrder).to.deep.equal({ names: [], times: [] });
     });
 
+    it('reports each completed frame once even when two arrive between benchmark samples', function () {
+        const frames = [];
+        profiler.onReport = (version, timings) => frames.push([version, timings.get('First')]);
+        request(profiler, 1);
+        request(profiler, 2);
+        profiler.report(1, [3, 4], 5);
+        profiler.report(2, [1, 1], 2);
+        profiler.report(2, [2, 2], 4);
+        expect(frames).to.deep.equal([[1, 3], [2, 1]]);
+    });
+
     it('names the render version the latest timings describe', function () {
         expect(profiler.renderVersion).to.equal(-1);
         request(profiler, 1);

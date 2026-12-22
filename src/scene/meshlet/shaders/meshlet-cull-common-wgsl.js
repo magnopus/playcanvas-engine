@@ -120,9 +120,11 @@ export const meshletRequestPagesWGSL = /* wgsl */ `
         for (var c = 0u; c < count; c++) {
             let page = cutGroups[start + c];
             let resident = residency[page] != ${PAGE_NOT_RESIDENT}u;
+            #ifndef MESHLET_SHADOW_PROBE
             let mark = select(${PAGE_REQUEST.MISSING}u, ${PAGE_REQUEST.USED}u, resident);
             // most pages are already marked this frame: read first so only a raise pays for the atomic
             if (atomicLoad(&requests[page]) < mark) { atomicMax(&requests[page], mark); }
+            #endif
             ready = ready && resident;
         }
         return ready;
@@ -136,6 +138,9 @@ export const meshletRequestPagesWGSL = /* wgsl */ `
  * @ignore
  */
 export const meshletCullVolumeWGSL = /* wgsl */ `
+    #ifdef MESHLET_SHADOW_PROBE
+        #include "shadowProbeCS"
+    #else
     fn meshletInCullVolume(center: vec3f, radius: f32) -> bool {
         for (var p = 0u; p < ${CULL_PARAMS.PLANE_COUNT}u; p++) {
             let plane = uniform.cullParams[${CULL_PARAMS.PLANES}u + p];
@@ -148,6 +153,7 @@ export const meshletCullVolumeWGSL = /* wgsl */ `
         }
         return true;
     }
+    #endif
 `;
 
 /**
