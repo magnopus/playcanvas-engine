@@ -13,6 +13,7 @@ import { MeshletDirector, MESHLET_DIRECTOR_SETTINGS } from './meshlet-director.j
 import { MeshletHzb } from './meshlet-hzb.js';
 import { RenderPassMeshletDraw } from './render-pass-meshlet-draw.js';
 import { MAX_CONCURRENT_FETCHES, MeshletFetchScheduler } from './streaming/meshlet-fetch-scheduler.js';
+import { MeshletPrefetcher } from './streaming/meshlet-prefetcher.js';
 
 /**
  * @import { ByteCache } from '../../platform/net/byte-cache.js'
@@ -490,6 +491,9 @@ class MeshletDirectorGroup {
     /** @type {MeshletFetchScheduler} */
     fetchScheduler = new MeshletFetchScheduler();
 
+    /** @type {MeshletPrefetcher} */
+    prefetcher = new MeshletPrefetcher(this.fetchScheduler);
+
     /** @type {MeshletShadowDemand|null} - Optional shadow pass installed before CameraFrame setup. */
     shadowDemand = null;
 
@@ -548,6 +552,7 @@ class MeshletDirectorGroup {
         this._cameras.forEach(c => c.destroy());
         this._cameras.clear();
         this.shadowDemand?.destroy();
+        this.prefetcher.destroy();
         this.fetchScheduler.clear();
         this.cullShaders.destroy();
     }
@@ -973,6 +978,9 @@ class MeshletDirectorGroup {
             // with occlusion off nothing asks for the camera's HZB, so the state is made here
             for (const cameraComponent of director.views.keys()) this._cameraState(cameraComponent);
         }
+
+        const camera = this._cameras.keys().next().value;
+        this.prefetcher.update(this.directors, camera?.entity?.getPosition() ?? null);
 
         this.shadowDemand?.casters?.dispatch(this.directors);
         this._cameras.forEach((state, cameraComponent) => {

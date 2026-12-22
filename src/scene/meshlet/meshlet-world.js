@@ -2253,7 +2253,7 @@ class MeshletWorld {
      * @param {number} instance - The instance index.
      * @param {Mat4} out - Receives the matrix.
      * @returns {MeshletPrimitive} The instance's primitive.
-     * @private
+     * @ignore
      */
     _instanceMatrix(instance, out) {
         const { placement, run, index } = this._locate(instance);

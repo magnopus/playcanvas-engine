@@ -212,6 +212,78 @@ describe('ByteCache', function () {
         });
     });
 
+    describe('#download', function () {
+
+        const FILE = bytes(100);
+        let requests;
+
+        // a store with its own thread: it fetches and stores the parts itself
+        class FetchingStore extends MemoryByteStore {
+            fail = false;
+
+            get canFetch() {
+                return true;
+            }
+
+            async fetchParts(url, { offset, partSize, names }) {
+                requests.push([offset, partSize * names.length]);
+                if (this.fail) throw new Error('offline');
+                const lengths = [];
+                for (let i = 0; i < names.length; i++) {
+                    const part = FILE.slice(offset + i * partSize, offset + (i + 1) * partSize);
+                    lengths.push(part.length);
+                    if (part.length) await this.write(names[i], part); // eslint-disable-line no-await-in-loop
+                }
+                return { lengths, size: FILE.length };
+            }
+        }
+
+        beforeEach(function () {
+            requests = [];
+        });
+
+        it('stores whole chunks up to the end of the file, and serves them', async function () {
+            const cache = await makeCache(new FetchingStore());
+            expect(await cache.download(URL_A, 0, 1000)).to.equal(100);
+            expect(cache.totalBytes).to.equal(100);
+            expect(cache.hasFile(URL_A)).to.equal(true);
+            expect(new Uint8Array(await cache.getRange(URL_A, 5, 90))).to.deep.equal(FILE.slice(5, 95));
+        });
+
+        it('skips the chunks already stored', async function () {
+            const cache = await makeCache(new FetchingStore());
+            await cache.putRange(URL_A, CHUNK, FILE.slice(CHUNK, CHUNK * 2));
+            await cache.download(URL_A, 0, CHUNK * 3);
+            expect(requests).to.deep.equal([[0, CHUNK], [CHUNK * 2, CHUNK]]);
+            expect(cache.totalBytes).to.equal(CHUNK * 3);
+            expect(await cache.download(URL_A, 0, CHUNK * 3)).to.equal(0);
+        });
+
+        it('rejects and keeps nothing when the request fails', async function () {
+            const store = new FetchingStore();
+            const cache = await makeCache(store);
+            store.fail = true;
+            const error = await cache.download(URL_A, 0, CHUNK).then(() => null, err => err);
+            expect(error.message).to.equal('offline');
+            expect(cache.totalBytes).to.equal(0);
+            store.fail = false;
+            expect(await cache.download(URL_A, 0, CHUNK)).to.equal(CHUNK);
+        });
+
+        it('finds downloaded chunks again in the next session', async function () {
+            const store = new FetchingStore();
+            const cache = await makeCache(store);
+            await cache.download(URL_A, 0, CHUNK * 2);
+            await cache.download(URL_A, CHUNK * 4, CHUNK);
+            await cache.flush();
+            const next = await makeCache(store);
+            expect(next.hasRange(URL_A, 0, CHUNK * 2)).to.equal(true);
+            expect(next.hasRange(URL_A, CHUNK * 2, CHUNK)).to.equal(false);
+            expect(next.hasRange(URL_A, CHUNK * 4, CHUNK)).to.equal(true);
+            expect(next.totalBytes).to.equal(CHUNK * 3);
+        });
+    });
+
     describe('#alignRange', function () {
 
         it('widens a range to whole chunks', async function () {

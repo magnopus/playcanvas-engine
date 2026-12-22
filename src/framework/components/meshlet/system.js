@@ -500,6 +500,48 @@ class MeshletComponentSystem extends ComponentSystem {
     }
 
     /**
+     * Sets the size {@link byteCache} may be filled to ahead of demand, in bytes. While nothing
+     * the view needs is waiting on the network, the geometry around the camera is downloaded into
+     * the cache in every direction, most visible detail first, so turning around or moving on
+     * streams from local storage. `Infinity` downloads the whole scene, as far as
+     * {@link ByteCache#maxBytes} allows. Textures are not included. Needs a {@link byteCache} and
+     * a server that supports range requests. Defaults to 0, which turns it off.
+     *
+     * @type {number}
+     * @example
+     * app.systems.meshlet.byteCache = new pc.ByteCache(new pc.OpfsByteStore('my-scene'), { maxBytes: 8e9 });
+     * app.systems.meshlet.prefetchBytes = 6e9;
+     */
+    set prefetchBytes(value) {
+        if (this.group) this.group.prefetcher.maxBytes = Math.max(0, value);
+    }
+
+    /**
+     * Gets the size {@link byteCache} may be filled to ahead of demand, in bytes.
+     *
+     * @type {number}
+     */
+    get prefetchBytes() {
+        return this._group?.prefetcher.maxBytes ?? MESHLET_DEFAULTS.prefetchBytes;
+    }
+
+    /**
+     * Progress of the downloads made ahead of demand (see {@link prefetchBytes}): whether there
+     * is more to do, the bytes downloaded by this page, and the bytes of all streamed geometry in
+     * the scene.
+     *
+     * @type {{ active: boolean, downloadedBytes: number, sceneBytes: number }}
+     */
+    get prefetchStatus() {
+        const prefetcher = this._group?.prefetcher;
+        return {
+            active: prefetcher?.active ?? false,
+            downloadedBytes: prefetcher?.downloadedBytes ?? 0,
+            sceneBytes: prefetcher?.sceneBytes ?? 0
+        };
+    }
+
+    /**
      * Sets whether the geometry pool is allocated at its full budget when the scene is built. By
      * default it starts small and grows with what is streamed, which saves memory in scenes that
      * use little of {@link poolBytes}, but each step to a pool of gigabytes stalls rendering for a

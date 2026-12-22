@@ -225,6 +225,10 @@ symlink to the bake folder on another disk. The source is too large to bake in o
    into the bake folder.
 5. Link `<bake_dir>` as `examples/assets/meshlets/zorah`.
 
+The example keeps what it fetches in the browser's private file system and, while idle, downloads the
+geometry around the camera there too, up to 20 GiB (`?cacheGiB=<n>`; `?prefetch=0` keeps only what was
+viewed, `?cache=0` nothing). Clear the site's data for `localhost:5555` to free the space.
+
 The example loads `scene.all.json` by default; `?scene=default` loads `scene.json`, for machines
 with less memory.
 
