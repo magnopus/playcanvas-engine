@@ -67,7 +67,7 @@ const MIN_INDIRECT_DISPATCH_SLOTS = 1024;
 
 // World settings a rebuild carries into the fresh world.
 const WORLD_SETTINGS = [
-    'poolBytes', 'texturePoolBytes', 'maxFineTextureSize', 'maxInstallBytesPerFrame', 'initialIndices',
+    'poolBytes', 'texturePoolBytes', 'maxFineTextureSize', 'maxInstallBytesPerFrame', 'preallocatePagePool', 'initialIndices',
     'initialRecords', 'indexBudgetFraction', 'rootBudgetFraction'
 ];
 

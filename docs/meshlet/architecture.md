@@ -130,10 +130,11 @@ Root admission also tests instances against the previous frame's pyramid (`occlu
 
 ### Streaming
 
-- `MeshletResidency` (per world). It pins every resource's root pages at load and fetches the playable floor eagerly (`loadFloor`). Each frame it reads back the request marks, queues missing pages, installs arrived pages into free or LRU-evicted slots (at most `maxInstallBytesPerFrame` per frame), and flushes the residency map. Failed streams back off exponentially, and a 404 kills the stream.
+- `MeshletResidency` (per world). It pins every resource's root pages at load and fetches the playable floor eagerly (`loadFloor`). Each frame it reads back the request marks, queues missing pages, installs arrived pages into free or LRU-evicted slots (at most `maxInstallBytesPerFrame` per frame), and flushes the residency map. Page uploads go through a `WebgpuWritePool` of mapped staging buffers: `writeBuffer` sends its bytes through Chrome's command stream, which a few megabytes a frame fill, and the main thread then blocks for up to a frame. Failed streams back off exponentially, and a 404 kills the stream.
 - `MeshletPageFetcher` (per resource). It sorts wanted pages by shard offset and merges them into byte runs (gaps up to 512 KiB, runs up to 16 MiB).
 - `MeshletFetchScheduler` (shared). It caps requests in flight (`maxConcurrentFetches`, raised while `fastLoad` applies before playable) and serves priority classes by share: roots, then pages, then texture tails, then fine mips. It coalesces nearby ranges on one URL, drops requests whose `stillWanted` has turned false, and consults the `ByteCache`.
 - `ByteCache` (`src/platform/net`). This is a persistent URL-keyed cache of aligned chunks, so ranges are served once every chunk they touch is stored, with LRU eviction past `maxBytes`. Storage goes through a `ByteStore`: `OpfsByteStore`, `CacheStorageByteStore` or `MemoryByteStore`. The same cache can also back `ResourceLoader#byteCache`.
+- The page pool grows on demand, and a step to 4 GB stalls frames for 300 to 450 ms. `preallocatePagePool` takes the whole budget when the world is built instead (the Zorah example does).
 
 "Playable" means the roots, the playable floor and the texture tails are resident. The playable floor is the coarsest level of each primitive that is not derived from sloppy (vertex-clustered) simplification (`MESHLET_FLAG_SLOPPY`), plus the pages needed to refine to it.
 

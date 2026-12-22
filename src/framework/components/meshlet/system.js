@@ -174,7 +174,8 @@ class MeshletComponentSystem extends ComponentSystem {
         texturePoolBytes: MESHLET_DEFAULTS.texturePoolBytes,
         maxFineTextureSize: MESHLET_DEFAULTS.maxFineTextureSize,
         maxDrawIndices: MESHLET_DEFAULTS.maxDrawIndices,
-        maxWorldMeshlets: MESHLET_DEFAULTS.maxWorldMeshlets
+        maxWorldMeshlets: MESHLET_DEFAULTS.maxWorldMeshlets,
+        preallocatePagePool: MESHLET_DEFAULTS.preallocatePagePool
     };
 
     /**
@@ -496,6 +497,27 @@ class MeshletComponentSystem extends ComponentSystem {
      */
     get byteCache() {
         return this._group?.byteCache ?? null;
+    }
+
+    /**
+     * Sets whether the geometry pool is allocated at its full budget when the scene is built. By
+     * default it starts small and grows with what is streamed, which saves memory in scenes that
+     * use little of {@link poolBytes}, but each step to a pool of gigabytes stalls rendering for a
+     * few hundred milliseconds. Set it before adding content. Defaults to false.
+     *
+     * @type {boolean}
+     */
+    set preallocatePagePool(value) {
+        this._setWorldSetting('preallocatePagePool', !!value);
+    }
+
+    /**
+     * Gets whether the geometry pool is allocated at its full budget when the scene is built.
+     *
+     * @type {boolean}
+     */
+    get preallocatePagePool() {
+        return this._worldSettings.preallocatePagePool;
     }
 
     /**

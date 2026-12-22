@@ -179,6 +179,8 @@ app.systems.meshlet.maxFineTextureSize = Number(params.get('maxTex')) || 4096;
 if (params.get('worldMeshlets')) {
     app.systems.meshlet.maxWorldMeshlets = Number(params.get('worldMeshlets')) * 1024 * 1024;
 }
+// growing a pool of gigabytes stalls frames for hundreds of milliseconds: take it all at load
+app.systems.meshlet.preallocatePagePool = params.get('prealloc') !== '0';
 app.systems.meshlet.occlusion = true;
 app.systems.meshlet.cssPixels = true;
 app.systems.meshlet.deferRebuildWhileLoading = true;

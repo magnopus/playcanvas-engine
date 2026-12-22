@@ -1,6 +1,7 @@
 import { Debug } from '../../../core/debug.js';
 import { now } from '../../../core/time.js';
 import { WebgpuReadbackPool } from '../../../platform/graphics/webgpu/webgpu-readback-pool.js';
+import { WebgpuWritePool } from '../../../platform/graphics/webgpu/webgpu-write-pool.js';
 import { PAGE_NOT_RESIDENT, PAGE_REQUEST } from '../constants.js';
 import { FETCH_PRIORITY_ROOTS } from './meshlet-fetch-scheduler.js';
 import { MeshletPageFetcher } from './meshlet-page-fetcher.js';
@@ -314,6 +315,7 @@ class MeshletResidency {
         this.device = device;
         this.world = world;
         this.readbackPool = new WebgpuReadbackPool(device);
+        if (device.isWebGPU) world.pageWrites = new WebgpuWritePool(/** @type {any} */ (device));
 
         const slots = world.poolSlots;
         // the pool starts small and grows toward this as demand fills it (see _grow)
@@ -395,6 +397,8 @@ class MeshletResidency {
     destroy() {
         this._destroyed = true;
         this.readbackPool.destroy();
+        this.world.pageWrites?.destroy();
+        this.world.pageWrites = null;
     }
 
     _streamOf(globalPage) {
@@ -683,7 +687,11 @@ class MeshletResidency {
             this.droppedNoSlot++;
             return;
         }
-        world.pagePool.write(slot * world.pageSizeBytes, pageWords);
+        if (world.pageWrites) {
+            world.pageWrites.write(world.pagePool, slot * world.pageSizeBytes, pageWords);
+        } else {
+            world.pagePool.write(slot * world.pageSizeBytes, pageWords);
+        }
         world.writePageRecords?.(globalPage, slot);
         world.residency[globalPage] = slot;
         world.contentVersion++;
@@ -906,6 +914,7 @@ class MeshletResidency {
 
         this._drainArrived();
         if (!this._headroomChecked && this.rootsLoaded && this.demandSettled) this._growForHeadroom();
+        world.pageWrites?.flush();
         this._flushResidency();
 
         if (!this.rootsResident) {
