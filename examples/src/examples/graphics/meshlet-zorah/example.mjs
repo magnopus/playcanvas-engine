@@ -21,8 +21,8 @@
 //   ?ssao=0                    start with SSAO off
 //   ?taa=0                     start with TAA off (SSAO keeps one sampling pattern): repeatable
 //                              frames for A/B screenshots and benchmarks
-//   ?raster=hybrid             rasterize small clusters in software (experimental; needs the
-//                              atomic-vec2u-min-max feature, default: hardware)
+//   ?raster=hardware           rasterize every cluster in hardware (default: hybrid, small clusters in
+//                              software where the device has the atomic-vec2u-min-max feature)
 //   ?vsmRaster=hardware        rasterize virtual shadow pages with indexed draws (default: compute)
 //   ?stencil=1                 give the scene target a stencil buffer and gate the hybrid raster's
 //                              lit resolve by stencil, not by an EQUAL depth test
@@ -182,8 +182,8 @@ if (params.get('worldMeshlets')) {
 app.systems.meshlet.occlusion = true;
 app.systems.meshlet.cssPixels = true;
 app.systems.meshlet.deferRebuildWhileLoading = true;
-// ?raster=hybrid: the experimental software rasterizer for small clusters
-app.systems.meshlet.rasterMode = params.get('raster') === 'hybrid' ? 'hybrid' : 'hardware';
+// the experimental software rasterizer for small clusters; ?raster=hardware turns it off
+app.systems.meshlet.rasterMode = params.get('raster') === 'hardware' ? 'hardware' : 'hybrid';
 
 // Manifest model URLs are relative to assets/meshlets, not the manifest directory.
 const assetBase = new URL('../', manifestUrl);
