@@ -612,6 +612,7 @@ class LitShader {
         this.fDefineSet(options.alphaTest, 'LIT_ALPHA_TEST');
         this.fDefineSet(options.useMsdf, 'LIT_MSDF');
         this.fDefineSet(options.ssao, 'LIT_SSAO');
+        this.fDefineSet(options.gi, 'LIT_GI');
         this.fDefineSet(options.useAo, 'LIT_AO');
         this.fDefineSet(options.msdfTextAttribute, 'LIT_MSDF_TEXT_ATTRIBUTE');
         this.fDefineSet(options.shadowCatcher, 'LIT_SHADOW_CATCHER');

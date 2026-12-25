@@ -89,7 +89,11 @@ export default /* wgsl */`
 #endif
 
 #ifdef LIT_ADD_AMBIENT
-    #include "ambientModifierPS"
+    #ifdef LIT_GI
+        #include "litGiPS"
+    #else
+        #include "ambientModifierPS"
+    #endif
     #include "ambientPS"
 #endif
 

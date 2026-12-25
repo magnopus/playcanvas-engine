@@ -68,6 +68,7 @@ export { LensFlareEffect } from './effects/lens-flare/lens-flare-effect.js';
 export { MotionBlurEffect } from './effects/motion-blur/motion-blur-effect.js';
 export { SmaaEffect } from './effects/smaa/smaa-effect.js';
 export { SsaoEffect } from './effects/ssao/ssao-effect.js';
+export { SurfaceCacheGiEffect } from './effects/surface-cache-gi/surface-cache-gi-effect.js';
 export { TaaEffect } from './effects/taa/taa-effect.js';
 export { VignetteEffect } from './effects/vignette/vignette-effect.js';
 export { VolumetricFogEffect } from './effects/volumetric-fog/volumetric-fog-effect.js';

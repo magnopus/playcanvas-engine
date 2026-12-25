@@ -110,6 +110,9 @@ class StandardMaterialOptionsBuilder {
         options.litOptions.ssao = cameraShaderParams?.ssaoEnabled;
         options.useAO = options.litOptions.ssao;
 
+        // true if a global illumination provider of the camera supplies the ambient light
+        options.litOptions.gi = !!cameraShaderParams?.giEnabled;
+
         // All texture related lit options
         options.litOptions.lightMapEnabled = options.lightMap || options.lightVertexColor;
         options.litOptions.dirLightMapEnabled = options.dirLightMap;

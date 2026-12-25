@@ -76,6 +76,7 @@ import litForwardBackendPS from '../chunks/lit/frag/pass-forward/litForwardBacke
 import litForwardDeclarationPS from '../chunks/lit/frag/pass-forward/litForwardDeclaration.js';
 import litForwardMainPS from '../chunks/lit/frag/pass-forward/litForwardMain.js';
 import litForwardPostCodePS from '../chunks/lit/frag/pass-forward/litForwardPostCode.js';
+import litGiPS from '../chunks/lit/frag/litGi.js';
 import litForwardPreCodePS from '../chunks/lit/frag/pass-forward/litForwardPreCode.js';
 import litMainPS from '../chunks/lit/frag/litMain.js';
 import litMainVS from '../chunks/lit/vert/litMain.js';
@@ -257,6 +258,7 @@ const shaderChunksWGSL = {
     litForwardDeclarationPS,
     litForwardMainPS,
     litForwardPostCodePS,
+    litGiPS,
     litForwardPreCodePS,
     litMainPS,
     litMainVS,

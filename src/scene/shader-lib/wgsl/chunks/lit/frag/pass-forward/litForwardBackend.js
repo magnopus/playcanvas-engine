@@ -164,6 +164,11 @@ fn evaluateBackend() -> FragmentOutput {
                 #ifdef LIT_SHEEN
                     sReflection = sReflection * reflectionOcclusion;
                 #endif
+
+                // the global illumination provider reflects its own light, see litGiPS
+                #if defined(LIT_GI) && !defined(LIT_IRIDESCENCE)
+                    dReflection = vec4f(modifyReflection(dReflection.rgb, litArgs_specularity, litArgs_gloss, litArgs_worldNormal, dViewDirW, dReflDirW), dReflection.a);
+                #endif
             #endif
 
         #endif

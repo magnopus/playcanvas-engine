@@ -122,6 +122,12 @@ class LitShaderOptions {
     ssao = false;
 
     /**
+     * Take the ambient light from the global illumination provider of the camera, which supplies
+     * the `litGiPS` chunk. WebGPU only.
+     */
+    gi = false;
+
+    /**
      * The value of {@link StandardMaterial#occludeSpecular}.
      */
     occludeSpecular = 0;

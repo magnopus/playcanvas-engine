@@ -21,6 +21,14 @@ class CameraShaderParams {
     /** @private */
     _ssaoEnabled = false;
 
+    /**
+     * True when a global illumination provider supplies the ambient light of the surfaces the camera
+     * renders, through the `litGiPS` chunk. WebGPU only.
+     *
+     * @private
+     */
+    _giEnabled = false;
+
     /** @private */
     _fog = FOG_NONE;
 
@@ -103,7 +111,7 @@ class CameraShaderParams {
      */
     get hash() {
         if (this._hash === undefined) {
-            const key = `${this.gammaCorrection}_${this.toneMapping}_${this.srgbRenderTarget}_${this.fog}_${this._clipPlanes}_${this.ssaoEnabled}_${this.sceneDepthMapLinear}_${this.sceneDepthMapPacked}_${this.sceneDepthMapReciprocal}_${this._sceneTextures.join('-')}`;
+            const key = `${this.gammaCorrection}_${this.toneMapping}_${this.srgbRenderTarget}_${this.fog}_${this._clipPlanes}_${this.ssaoEnabled}_${this.giEnabled}_${this.sceneDepthMapLinear}_${this.sceneDepthMapPacked}_${this.sceneDepthMapReciprocal}_${this._sceneTextures.join('-')}`;
             this._hash = hashCode(key);
         }
         return this._hash;
@@ -185,6 +193,17 @@ class CameraShaderParams {
 
     get ssaoEnabled() {
         return this._ssaoEnabled;
+    }
+
+    set giEnabled(value) {
+        if (this._giEnabled !== value) {
+            this._giEnabled = value;
+            this.markDirty();
+        }
+    }
+
+    get giEnabled() {
+        return this._giEnabled;
     }
 
     set gammaCorrection(value) {
