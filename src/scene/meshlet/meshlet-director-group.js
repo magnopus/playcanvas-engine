@@ -851,15 +851,17 @@ class MeshletDirectorGroup {
             state.passesAdded = false;
             state.shadeMode = this.swShadeMode;
             state.gather(this.directors, cameraComponent);
-            // a CameraFrame caches the pass chain it splices the meshlet passes into
-            if (state.builtKey && state.builtKey !== state.passKey) {
+            // no world has a view of this camera any more
+            const unused = !state.views.length;
+            // a CameraFrame caches the pass chain it splices the meshlet passes into, which must
+            // not outlive the passes either
+            if (state.builtKey && (unused || state.builtKey !== state.passKey)) {
                 state.builtKey = '';
                 cameraComponent.camera?.framePasses?.forEach((pass) => {
                     if ('layersDirty' in pass) pass.layersDirty = true;
                 });
             }
-            // no world has a view of this camera any more
-            if (!state.views.length) {
+            if (unused) {
                 state.destroy();
                 this._cameras.delete(cameraComponent);
             }

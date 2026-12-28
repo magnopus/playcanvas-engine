@@ -557,4 +557,24 @@ describe('MeshletDirectorGroup', function () {
         group.update(comp);
         expect(group._cameras.has(cameraComponent)).to.equal(false);
     });
+
+    it('rebuilds the frame of a camera whose worlds are gone, as it holds their passes', function () {
+        finalizeStreamed();
+        const colorBuffer = new Texture(device, { width: 64, height: 64 });
+        const rt = new RenderTarget({ colorBuffer, depth: false });
+        const framePass = { layersDirty: false };
+        cameraComponent.camera.framePasses = [framePass];
+        group.buildCameraFramePasses(cameraComponent, rt, true);
+        for (const director of group.directors) {
+            director.views.forEach(view => view.destroy());
+            director.views.clear();
+            director.update = () => {};
+        }
+        framePass.layersDirty = false;
+        group.update(comp);
+        expect(group._cameras.has(cameraComponent)).to.equal(false);
+        expect(framePass.layersDirty).to.equal(true);
+        rt.destroy();
+        colorBuffer.destroy();
+    });
 });

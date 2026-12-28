@@ -13,15 +13,19 @@ import {
     AppOptions,
     Asset,
     AssetListLoader,
+    AutoExposureEffect,
     CameraComponentSystem,
     CameraFrame,
     Color,
     ContainerHandler,
     DEVICETYPE_WEBGPU,
+    DISPLAYFORMAT_HDR,
+    DISPLAYFORMAT_LDR,
     Entity,
     FILLMODE_FILL_WINDOW,
     Keyboard,
     LightComponentSystem,
+    MeshletComponentSystem,
     Mouse,
     PIXELFORMAT_RGBA16F,
     RESOLUTION_AUTO,
@@ -33,6 +37,7 @@ import {
     SurfaceCacheGiEffect,
     TEXTURETYPE_RGBP,
     TONEMAP_AGX,
+    TONEMAP_LINEAR,
     TextureHandler,
     TouchDevice,
     Vec3,
@@ -62,8 +67,22 @@ basisInitialize({
 // a large scene, which is a local asset, not committed - see examples/assets/meshlets/README.md
 const BISTRO_URL = './assets/meshlets/bistro-raw-ktx2.glb';
 
+// the same scene and Sponza as streamed meshlets, local assets as well. Light bounces between them by the coarse
+// proxies which are baked next to the meshlets
+const MESHLET_URLS = {
+    'bistro-meshlets': ['./assets/meshlets/bistro-v2-gi.glb'],
+    'sponza-meshlets': ['./assets/meshlets/sponza_meshlets-gi.glb', './assets/meshlets/sponza_curtains-gi.glb']
+};
+
+// ?benchmark=1, see benchmark.mjs
+const isBenchmark = new URLSearchParams(window.location.search).get('benchmark') === '1';
+
 const device = await createGraphicsDevice(canvas, {
-    deviceTypes: [DEVICETYPE_WEBGPU]
+    deviceTypes: [DEVICETYPE_WEBGPU],
+
+    // a 16 bit float canvas on displays which support HDR, LDR elsewhere. The benchmark compares
+    // images, which are not to depend on the display
+    displayFormat: isBenchmark ? DISPLAYFORMAT_LDR : DISPLAYFORMAT_HDR
 });
 
 const createOptions = new AppOptions();
@@ -76,6 +95,7 @@ createOptions.componentSystems = [
     RenderComponentSystem,
     CameraComponentSystem,
     LightComponentSystem,
+    MeshletComponentSystem,
     ScriptComponentSystem
 ];
 createOptions.resourceHandlers = [ScriptHandler, TextureHandler, ContainerHandler];
@@ -109,6 +129,10 @@ app.scene.skyboxMip = 1;
 app.scene.skyboxIntensity = 0.6;
 app.scene.exposure = 1.0;
 
+app.systems.meshlet.poolBytes = 1024 * 1024 * 1024;
+app.systems.meshlet.texturePoolBytes = 512 * 1024 * 1024;
+app.systems.meshlet.shadows = true;
+
 // Camera + CameraControls
 const cameraEntity = new Entity('Camera');
 cameraEntity.addComponent('camera', {
@@ -129,6 +153,12 @@ cameraFrame.taa.jitter = 1;
 
 const gi = new SurfaceCacheGiEffect(device);
 cameraFrame.addEffect(gi);
+
+// the light inside is a small part of that outside, so the exposure adapts to what the camera sees
+const autoExposure = new AutoExposureEffect(device);
+autoExposure.minEv = 0;
+autoExposure.maxEv = 4;
+cameraFrame.addEffect(autoExposure);
 
 // a flashlight held by the camera, a narrow light of which nearly all the light in the dark is bounced
 const flashlight = new Entity('Flashlight');
@@ -205,6 +235,7 @@ let sun = null;
 let sunYaw = 0;
 let sunIntensity = 2;
 let skyIntensity = 0.6;
+let sceneExposure = 1;
 
 /**
  * Moves the sun to the time of day, dims it and the sky toward the night, and enables or disables
@@ -223,7 +254,11 @@ const applyLighting = () => {
     app.scene.skyboxIntensity = skyIntensity * (0.02 + 0.98 * Math.min(Math.max((elevation + 6) / 20, 0), 1));
 
     // the eyes adapt to the night
-    app.scene.exposure = (2 - day) * data.get('data.exposure');
+    app.scene.exposure = (2 - day) * sceneExposure * data.get('data.exposure');
+
+    // darker than middle gray, for the shade to still look like it, and the night even more so
+    autoExposure.compensation = -2.5 + 1.5 * day;
+    cameraFrame.update();
     flashlight.enabled = data.get('data.flashlight');
 
     sceneRoot.findComponents('light').forEach((light) => {
@@ -288,6 +323,45 @@ const addBistro = (root) => {
     app.assets.load(bistro);
 };
 
+/** @type {Map<string, Asset>} */
+const meshletAssets = new Map();
+
+/**
+ * Loads a streamed meshlet asset once, and adds it to the scene. The geometry it holds which is not made
+ * of meshlets, as it is transparent, renders as usual.
+ *
+ * @param {Entity} root - The scene root.
+ * @param {string} url - The URL of the asset.
+ */
+const addMeshlets = (root, url) => {
+    let asset = meshletAssets.get(url);
+    if (!asset) {
+        asset = new Asset(url, 'container', { url });
+        asset.once('error', (err) => {
+            console.warn(
+                `Surface cache GI example: failed to load ${url} (local asset, see examples/assets/meshlets/README.md)`,
+                err
+            );
+        });
+        meshletAssets.set(url, asset);
+        app.assets.add(asset);
+    }
+    asset.ready(() => {
+        if (sceneRoot !== root) return;
+        const entity = new Entity(url);
+        entity.addComponent('meshlet', { asset });
+        const resource = /** @type {ContainerResource} */ (asset.resource);
+        if (resource.renders.some((render) => render.resource.meshes.length > 0)) {
+            const instance = resource.instantiateRenderEntity({ skipBlendedShadowCasters: true });
+            instance.findComponents('light').forEach((light) => light.entity.destroy());
+            entity.addChild(instance);
+        }
+        root.addChild(entity);
+        applyLighting();
+    });
+    app.assets.load(asset);
+};
+
 const buildScene = (sceneName) => {
     if (sceneRoot) {
         sceneRoot.destroy();
@@ -295,12 +369,14 @@ const buildScene = (sceneName) => {
     }
 
     // the glass of the Bistro refracts the scene
-    cameraFrame.rendering.sceneColorMap = sceneName === 'bistro';
+    cameraFrame.rendering.sceneColorMap = sceneName.startsWith('bistro');
     cameraFrame.update();
 
     // drop the light of the previous scene
     gi.reset();
+    autoExposure.reset();
     skyIntensity = 0.6;
+    sceneExposure = 1;
     movers.length = 0;
     lamps.clear();
 
@@ -422,15 +498,29 @@ const buildScene = (sceneName) => {
         addPrimitive(root, 'Block', 'box', [-3.5, 0.75, 3], [1.5, 1.5, 1.5], white);
 
         focusCamera([4.5, 1.8, 7], [-0.5, 1.4, -2]);
-    } else if (sceneName === 'bistro') {
+    } else if (sceneName === 'bistro' || sceneName === 'bistro-meshlets') {
         sunYaw = -120;
         sunIntensity = 3;
         // the ground receives about 6 times as much light from the sun as from a clear sky
         skyIntensity = 1.4;
         sun.light.shadowDistance = 100;
         sun.light.numCascades = 4;
-        addBistro(root);
+        if (sceneName === 'bistro') {
+            addBistro(root);
+        } else {
+            MESHLET_URLS[sceneName].forEach((url) => addMeshlets(root, url));
+        }
         focusCamera([-14, 4, 8], [2, 2, -2]);
+    } else if (sceneName === 'sponza-meshlets') {
+        // the sun shines into the courtyard, and only bounced light reaches the galleries around it
+        sunYaw = 100;
+        sunIntensity = 4;
+        skyIntensity = 1.4;
+        sceneExposure = 2.5;
+        sun.light.shadowDistance = 60;
+        sun.light.numCascades = 4;
+        MESHLET_URLS[sceneName].forEach((url) => addMeshlets(root, url));
+        focusCamera([-9, 1.7, 0], [6, 3, 0]);
     } else {
         // 'room': open-fronted Cornell-style room (red left, green right, white elsewhere)
         sunYaw = -35;
@@ -492,17 +582,24 @@ const buildScene = (sceneName) => {
     applyLighting();
 };
 
+// ACES darkens the shadows, and with them most of the indirect light, much more than AgX. Both
+// compress the light to the range of an LDR display, so HDR output only scales it by the exposure
+const defaultTonemapping = (hdr) => (hdr ? TONEMAP_LINEAR : TONEMAP_AGX);
+
 // Default observer data
 data.set('data', {
     scene: 'room',
+    hdr: device.isHdr,
+    hdrSupported: device.isHdr,
     lights: true,
     lamps: 1,
     flashlight: false,
     animate: true,
     timeOfDay: 10,
     exposure: 1.5,
-    // ACES darkens the shadows, and with them most of the indirect light, much more than AgX
-    tonemapping: TONEMAP_AGX,
+    // the benchmark compares images, so needs them to have the same exposure
+    autoExposure: !isBenchmark,
+    tonemapping: defaultTonemapping(device.isHdr),
     enabled: true,
     debugMode: 'none',
     intensity: gi.intensity,
@@ -510,6 +607,7 @@ data.set('data', {
     bounceAllocation: gi.bounceAllocation,
     patchSize: gi.patchSize,
     rays: gi.rays,
+    guiding: gi.guiding,
     history: gi.history,
     downsample: gi.downsample,
     denoiseSteps: gi.denoiseSteps
@@ -523,15 +621,28 @@ const settings = [
     'bounceAllocation',
     'patchSize',
     'rays',
+    'guiding',
     'history',
     'downsample',
     'denoiseSteps'
 ];
 
+// the format of the canvas is fixed, but its range can be limited to that of an LDR display
+const applyHdr = () => {
+    if (device.isHdr) {
+        // internals of the WebGPU device, the engine has no API to change this
+        const { canvasConfig, gpuContext } = /** @type {any} */ (device);
+        canvasConfig.toneMapping.mode = data.get('data.hdr') ? 'extended' : 'standard';
+        gpuContext.configure(canvasConfig);
+    }
+};
+
 const applyData = () => {
     for (const name of settings) {
         gi[name] = data.get(`data.${name}`);
     }
+    // the debug views show values, which are to stay comparable
+    autoExposure.enabled = data.get('data.autoExposure') && data.get('data.debugMode') === 'none';
     cameraFrame.rendering.toneMapping = data.get('data.tonemapping');
     cameraFrame.update();
 };
@@ -539,6 +650,9 @@ const applyData = () => {
 data.on('*:set', (path, value) => {
     if (path === 'data.scene') {
         buildScene(value);
+    } else if (path === 'data.hdr') {
+        applyHdr();
+        data.set('data.tonemapping', defaultTonemapping(value));
     } else if (
         path === 'data.timeOfDay' ||
         path === 'data.exposure' ||
@@ -565,8 +679,7 @@ app.start();
 buildScene(data.get('data.scene'));
 applyData();
 
-// ?benchmark=1, see benchmark.mjs
-if (new URLSearchParams(window.location.search).get('benchmark') === '1') {
+if (isBenchmark) {
     Object.assign(window, { giBenchmark: createBenchmark({ app, gi, cameraFrame, camera: cameraEntity, data }) });
 }
 

@@ -83,7 +83,7 @@ export const createBenchmark = ({ app, gi, cameraFrame, camera, data }) => {
         const renderer = effect._renderer;
         const { ringBuffer, patchBuffer, gridSize } = renderer;
         const ring = await ringBuffer.read(0, 24, new Uint32Array(6), true);
-        const selected = await renderer._selectedBuffer.read(0, 4, new Uint32Array(1), true);
+        const selected = await renderer._selectedBuffer.read(0, 8, new Uint32Array(2), true);
         const words = await patchBuffer.read(0, patchBuffer.byteSize, new Uint32Array(patchBuffer.byteSize / 4), true);
         const stride = words.length / (gridSize[2] + 1);
         let live = 0;
@@ -94,7 +94,7 @@ export const createBenchmark = ({ app, gi, cameraFrame, camera, data }) => {
             live++;
             if (words[o + 6] !== 0 && gridSize[3] - words[o + 6] < 16) seen++;
         }
-        return { live, seen, traced: selected[0] };
+        return { live, seen, traced: selected[0] + selected[1] };
     };
 
     // submits a compute pass a number of times, and returns the milliseconds each took

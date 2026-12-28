@@ -363,6 +363,39 @@ describe('FramePassCameraFrame', function () {
 
     describe('viewport', function () {
 
+        it('gives the scene render target its size as soon as it is created', function () {
+            // the meshlets are culled for it before the scene pass updates
+            app.graphicsDevice.canvas.width = 640;
+            app.graphicsDevice.canvas.height = 360;
+            cameraFrame.update();
+            const { rt } = cameraFrame.renderPassCamera;
+            expect([rt.width, rt.height]).to.deep.equal([640, 360]);
+
+            // and when the passes are built again
+            cameraFrame.rendering.renderTargetScale = 0.5;
+            cameraFrame.update();
+            cameraFrame.rendering.samples = 4;
+            cameraFrame.update();
+            const { rt: next } = cameraFrame.renderPassCamera;
+            expect(next).to.not.equal(rt);
+            expect([next.width, next.height]).to.deep.equal([320, 180]);
+        });
+
+        it('builds its passes while the device is lost', function () {
+            // a WebGPU device has no back buffer then, and an error here would keep it from being restored
+            const device = app.graphicsDevice;
+            const { backBuffer } = device;
+            device.backBuffer = null;
+            try {
+                cameraFrame.rendering.samples = 4;
+                expect(() => cameraFrame.update()).to.not.throw();
+            } finally {
+                device.backBuffer = backBuffer;
+            }
+            const { rt } = cameraFrame.renderPassCamera;
+            expect([rt.width, rt.height]).to.deep.equal([device.width, device.height]);
+        });
+
         // the output the camera frame writes to is the back buffer, whose size is the app's
         const outputViewport = (rect) => {
             const { width, height } = app.graphicsDevice;

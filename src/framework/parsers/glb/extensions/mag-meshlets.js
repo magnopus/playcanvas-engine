@@ -3,7 +3,7 @@ import { Mat4 } from '../../../../core/math/mat4.js';
 import { Quat } from '../../../../core/math/quat.js';
 import { Vec3 } from '../../../../core/math/vec3.js';
 import { http, Http } from '../../../../platform/net/http.js';
-import { PAGE_SIZE_BYTES } from '../../../../scene/meshlet/constants.js';
+import { MESHLET_LIGHTING_VERSION, PAGE_SIZE_BYTES } from '../../../../scene/meshlet/constants.js';
 import { MeshletResource, MeshletPrimitive } from '../../../../scene/meshlet/meshlet-resource.js';
 import { MeshletInstanceListBuilder } from '../../../../scene/meshlet/meshlet-instance-list.js';
 import { GltfAccessor } from '../gltf-accessor.js';
@@ -12,10 +12,11 @@ import { GltfAccessor } from '../gltf-accessor.js';
 // produced by gltf-tools. The per-primitive extension carries a single resident meshletData
 // accessor (32 u32 per meshlet, the exact GPU layout); the root extension carries the stream
 // manifest (binary page table, shard blob URIs, uniform page size, position grid). See the
-// gltf-tools specs MAG_meshlets_gpu.md / MAG_meshlets_stream.md.
+// gltf-tools specs MAG_meshlets_gpu.md / MAG_meshlets_stream.md / MAG_meshlets_lighting.md.
 
 const gpuExtensionName = 'MAG_meshlets_gpu';
 const streamExtensionName = 'MAG_meshlets_stream';
+const lightingExtensionName = 'MAG_meshlets_lighting';
 
 /**
  * @import { GraphicsDevice } from '../../../../platform/graphics/graphics-device.js'
@@ -316,6 +317,16 @@ const createMeshlets = (device, gltf, bufferViews) => {
     const textureDef = gltf.extensions?.MAG_texture_streaming;
     if (textureDef && Array.isArray(textureDef.arrays)) {
         resource.textureManifest = { arrays: textureDef.arrays };
+    }
+
+    // coarse proxies of the primitives for tracing light (MAG_meshlets_lighting root extension),
+    // which rendering does without
+    const lightingDef = gltf.extensions?.[lightingExtensionName];
+    if (lightingDef?.version === MESHLET_LIGHTING_VERSION && typeof lightingDef.uri === 'string') {
+        const { uri, byteLength, tableByteLength, hash = null } = lightingDef;
+        resource.lighting = { uri, byteLength, tableByteLength, hash };
+    } else if (lightingDef) {
+        Debug.warn(`glTF ${lightingExtensionName} version ${lightingDef.version} is not supported, expected ${MESHLET_LIGHTING_VERSION}, ignored.`);
     }
 
     // baked material table (root MAG_meshlets_gpu block, optional):

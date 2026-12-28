@@ -6,12 +6,14 @@ import { Debug } from '../../../core/debug.js';
 
 /**
  * Fetch priorities, lowest first. Root shards gate rendering anything, geometry pages gate the
- * LOD cut, texture tails gate a texture showing at all, fine mips only sharpen one.
+ * LOD cut, texture tails gate a texture showing at all, fine mips only sharpen one. Idle requests
+ * are for what the camera does not see directly, and get no slot while anything else is queued.
  */
 export const FETCH_PRIORITY_ROOTS = 0;
 export const FETCH_PRIORITY_PAGES = 1;
 export const FETCH_PRIORITY_TAILS = 2;
 export const FETCH_PRIORITY_FINE = 3;
+export const FETCH_PRIORITY_IDLE = 4;
 
 /** Default cap on sidecar requests in flight. */
 export const MAX_CONCURRENT_FETCHES = 16;
@@ -39,6 +41,12 @@ export const MAX_COALESCED_BYTES = 8 * 1024 * 1024;
 const PRIORITY_SHARE = [1, 0.5, 0.25, 0.25];
 
 /**
+ * How long idle requests wait behind the others, in milliseconds, before a single one of them goes
+ * first. A scene that never stops streaming pages would starve them otherwise.
+ */
+const MAX_IDLE_WAIT = 3000;
+
+/**
  * @typedef {object} MeshletFetchRequestOptions
  * @property {string|null} [credentials] - Fetch credentials mode, or null for the default.
  * @property {string|null} [cacheVersion] - Versions the request's `MeshletFetchScheduler#byteCache`
@@ -64,7 +72,8 @@ const PRIORITY_SHARE = [1, 0.5, 0.25, 0.25];
  * each other go out as one Range request and are sliced apart on arrival, and a queued request
  * whose `stillWanted` callback has turned false by the time a slot frees is dropped instead of
  * fetched (a fine mip whose slot was evicted while it waited). Priority is by share, not
- * strict: see {@link PRIORITY_SHARE}. A URL whose host answers a Range request with the whole
+ * strict: see {@link PRIORITY_SHARE}. Only idle requests are strictly last, but for one each
+ * {@link MAX_IDLE_WAIT}. A URL whose host answers a Range request with the whole
  * file is kept in memory and its later ranges are served from it.
  *
  * @ignore
@@ -80,7 +89,7 @@ class MeshletFetchScheduler {
     sent = 0;
 
     /** @type {number[]} - requests sent per FETCH_PRIORITY_* value. */
-    sentByPriority = [0, 0, 0, 0];
+    sentByPriority = [0, 0, 0, 0, 0];
 
     /** @type {number} - queued requests dropped as no longer wanted. */
     dropped = 0;
@@ -107,7 +116,10 @@ class MeshletFetchScheduler {
      * priority: number, stillWanted: (() => boolean)|null, view: boolean, resolve: Function, reject: Function }>>}
      * @private
      */
-    _queues = [[], [], [], []];
+    _queues = [[], [], [], [], []];
+
+    /** @type {number} - when an idle request was last sent, or began to wait. @private */
+    _idleSince = 0;
 
     /**
      * Whole files of hosts that ignore the Range header, by cache URL. Each such response
@@ -120,7 +132,7 @@ class MeshletFetchScheduler {
     _wholeFiles = new Map();
 
     /** @type {number[]} - requests in flight per priority. @private */
-    _activeByPriority = [0, 0, 0, 0];
+    _activeByPriority = [0, 0, 0, 0, 0];
 
     /** @type {number} - byte cache reads completed. */
     cacheReads = 0;
@@ -146,7 +158,7 @@ class MeshletFetchScheduler {
      * @type {Array<Array<{ queuedAt: number, read: () => Promise<any>, stillWanted: (() => boolean)|null, resolve: Function, reject: Function }>>}
      * @private
      */
-    _cacheQueues = [[], [], [], []];
+    _cacheQueues = [[], [], [], [], []];
 
     /**
      * @param {number} [maxConcurrent] - Cap on requests in flight.
@@ -193,7 +205,7 @@ class MeshletFetchScheduler {
      */
     clear() {
         const queues = this._queues;
-        this._queues = [[], [], [], []];
+        this._queues = [[], [], [], [], []];
         this._wholeFiles.clear();
         for (const queue of this._cacheQueues) {
             this.dropped += queue.length;
@@ -294,6 +306,7 @@ class MeshletFetchScheduler {
         return new Promise((resolve, reject) => {
             const p = Math.min(Math.max(priority | 0, 0), this._queues.length - 1);
             const cacheUrl = cacheVersion ? `${url}#v=${cacheVersion}` : url;
+            if (this.queued === 0) this._idleSince = performance.now();
             this._queues[p].push({ url, cacheUrl, offset, length, credentials, priority: p, stillWanted, view: offset >= 0 && view, resolve, reject });
             this._pump();
         });
@@ -326,20 +339,22 @@ class MeshletFetchScheduler {
     /**
      * The priority to dispatch from next: the most urgent non-empty queue still under its share
      * of the cap; when every waiting priority is at its share, the most urgent one takes the
-     * spare slot.
+     * spare slot. Idle requests have no share, and go when nothing else waits or they did for long.
      *
      * @returns {number} The priority, or -1 when nothing is queued.
      * @private
      */
     _next() {
+        const idle = this._queues[FETCH_PRIORITY_IDLE].length > 0;
+        if (idle && performance.now() - this._idleSince >= MAX_IDLE_WAIT) return FETCH_PRIORITY_IDLE;
         let first = -1;
-        for (let p = 0; p < this._queues.length; p++) {
+        for (let p = 0; p < PRIORITY_SHARE.length; p++) {
             if (!this._queues[p].length) continue;
             if (first < 0) first = p;
             const share = Math.max(1, Math.ceil(this.maxConcurrent * PRIORITY_SHARE[p]));
             if (this._activeByPriority[p] < share) return p;
         }
-        return first;
+        return first < 0 && idle ? FETCH_PRIORITY_IDLE : first;
     }
 
     /**
@@ -395,6 +410,7 @@ class MeshletFetchScheduler {
         const head = batch[0];
         this.sentByPriority[head.priority]++;
         this._activeByPriority[head.priority]++;
+        if (head.priority === FETCH_PRIORITY_IDLE) this._idleSince = performance.now();
         const ranged = head.offset >= 0;
         const cacheUrl = head.cacheUrl;
         const cache = this.byteCache?.accepts(cacheUrl) ? this.byteCache : null;

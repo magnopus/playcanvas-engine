@@ -250,7 +250,7 @@ class SurfaceCacheLightTree {
      * @returns {number} The area of the lamps of the emitter, on average.
      */
     writeEmitter(index, { triangles, topology, transform: m, material, luminance, twoSided, openness }, f32, u32, triangleBase, nodeBase) {
-        const { positions, uvs, index: corner } = triangles;
+        const { positions, uvs, index: corner, emission, brightness } = triangles;
         const { order } = topology;
         const leaves = this._leaves;
         const firstTriangle = this._triangleStarts[index];
@@ -277,7 +277,11 @@ class SurfaceCacheLightTree {
                     uv[k * 2 + 1] = uvs[v * 2 + 1];
                 }
             }
-            packUvs(uv, u32, o + 12, o + 7, o + 11);
+            if (emission) {
+                u32[o + 12] = emission[order[i]];
+            } else {
+                packUvs(uv, u32, o + 12, o + 7, o + 11);
+            }
             u32[o + 13] = material;
 
             const x = f32[o + 5] * f32[o + 10] - f32[o + 6] * f32[o + 9];
@@ -285,7 +289,7 @@ class SurfaceCacheLightTree {
             const z = f32[o + 4] * f32[o + 9] - f32[o + 5] * f32[o + 8];
             const length = Math.sqrt(x * x + y * y + z * z);
             const scale = length > 0 ? 1 / length : 0;
-            leaves[l + POWER] = length * 0.5 * luminance;
+            leaves[l + POWER] = length * 0.5 * luminance * (brightness ? brightness[order[i]] : 1);
             leaves[l + AXIS] = x * scale;
             leaves[l + AXIS + 1] = y * scale;
             leaves[l + AXIS + 2] = z * scale;

@@ -1011,3 +1011,72 @@ export const MESHLET_DISPATCH_WIDTH = 4096;
  * @ignore
  */
 export const MESHLET_STRIDED_GROUPS = 1024;
+
+/**
+ * First word of a file of lighting proxies (MAG_meshlets_lighting), and the version read here.
+ *
+ * @ignore
+ */
+export const MESHLET_LIGHTING_MAGIC = 0x474C474D;
+
+/** @ignore */
+export const MESHLET_LIGHTING_VERSION = 2;
+
+/**
+ * Header word offsets of a file of lighting proxies. RECORD_COUNT records follow it, see
+ * MESHLET_LIGHTING_RECORD, and then what those refer to.
+ *
+ * @ignore
+ */
+export const MESHLET_LIGHTING_HEADER = {
+    MAGIC: 0,
+    VERSION: 1,
+    PRIMITIVE_COUNT: 2,
+    RECORD_COUNT: 3
+};
+
+/** @ignore */
+export const MESHLET_LIGHTING_HEADER_U32S = 4;
+
+/**
+ * Word offsets of a record in a file of lighting proxies. There is one for each level of detail of each part
+ * of a primitive, in the order of the primitives, the parts, and the errors, the smallest first. A primitive
+ * without any has no proxy. The arrays are given by their byte offsets in the file. Those of a record follow
+ * each other, each padded to a multiple of four bytes:
+ *
+ * - VERTICES: u16x3 per vertex, a position is ORIGIN + value * STEP.
+ * - INDICES: three u16 per triangle, or u32 with MESHLET_LIGHTING_FLAG_WIDE_INDICES.
+ * - COLORS: rgba8 per triangle, the square roots of the linear albedo, and the opacity.
+ * - EMISSION: rgb9e5 per triangle, or 0 without.
+ *
+ * @ignore
+ */
+export const MESHLET_LIGHTING_RECORD = {
+    VERTEX_COUNT: 0,
+    TRIANGLE_COUNT: 1,
+    VERTICES: 2,
+    INDICES: 3,
+    COLORS: 4,
+    EMISSION: 5,
+    FLAGS: 6,
+    ERROR: 7,       // f32, how far the triangles are off the surface, in object space
+    ORIGIN: 8,      // f32x3
+    STEP: 11,       // f32x3
+    PRIMITIVE: 14,
+    PART: 15
+};
+
+/** @ignore */
+export const MESHLET_LIGHTING_RECORD_U32S = 16;
+
+/** @ignore */
+export const MESHLET_LIGHTING_FLAG_TWO_SIDED = 1 << 0;
+
+/** @ignore */
+export const MESHLET_LIGHTING_FLAG_EMISSIVE = 1 << 1;
+
+/** @ignore */
+export const MESHLET_LIGHTING_FLAG_OPACITY = 1 << 2;
+
+/** @ignore */
+export const MESHLET_LIGHTING_FLAG_WIDE_INDICES = 1 << 3;

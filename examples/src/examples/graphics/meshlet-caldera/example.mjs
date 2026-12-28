@@ -13,6 +13,7 @@ import {
     AppBase,
     AppOptions,
     Asset,
+    AutoExposureEffect,
     BLEND_NORMAL,
     basisInitialize,
     Picker,
@@ -46,6 +47,7 @@ import {
     SHADOW_PCSS_32F,
     ScriptComponentSystem,
     StandardMaterial,
+    SurfaceCacheGiEffect,
     TONEMAP_ACES2,
     TextureHandler,
     TouchDevice,
@@ -161,12 +163,16 @@ app.systems.meshlet.deferRebuildWhileLoading = params.get('progressive') !== '1'
 // ?clutter=1 also loads the terrain tiles' baked trees (pipeline.sh CLUTTER=trees), ?clutter=all
 // their grass, plants and rocks too (CLUTTER=all), where present
 const clutter = params.get('clutter');
+// ?gi=1 lights the scene with SurfaceCacheGiEffect. It loads the regions with their lighting proxies, which
+// tools/bake-lighting.mjs of gltf-tools writes next to them, see examples/assets/meshlets/README.md
+const giOn = params.get('gi') === '1';
+const lit = (/** @type {string} */ url) => (giOn ? url.replace(/\.glb$/, '-gi.glb') : url);
 for (const region of regions) {
     const extra =
         clutter === 'all' ? (region.clutterAll ?? region.clutter) : clutter === '1' ? region.clutter : undefined;
     const urls = extra ? [region.url, extra] : [region.url];
     for (const url of urls) {
-        const asset = new Asset(region.label, 'container', { url: BASE + url });
+        const asset = new Asset(region.label, 'container', { url: BASE + lit(url) });
         asset.once('error', (err) => console.error(`Caldera: failed to load ${url}`, err));
         app.assets.add(asset);
         const entity = new Entity(region.label);
@@ -249,6 +255,26 @@ if (blur) {
     cameraFrame.addEffect(blur);
     app.on('destroy', () => blur.destroy());
     cc.moveDamping = cc.rotateDamping = cc.zoomDamping = 0.94;
+}
+if (giOn) {
+    // ?giCascades= sets how far its light reaches, 1 km with the most of 8, and half as far with each less
+    const gi = new SurfaceCacheGiEffect(device);
+    gi.cascades = Number(params.get('giCascades')) || 8;
+    cameraFrame.addEffect(gi);
+    app.on('destroy', () => gi.destroy());
+
+    // The inside of a building gets a few percent of the light outside, which is black at the exposure for
+    // daylight, so the exposure adapts to it like the eye does. Not to less than that of daylight, for the
+    // open to look the same as without it. ?autoExposure=0 turns it off.
+    if (params.get('autoExposure') !== '0') {
+        const autoExposure = new AutoExposureEffect(device);
+        autoExposure.minEv = 0;
+        autoExposure.maxEv = 5;
+        // darker than daylight, and not too bright at the doors
+        autoExposure.compensation = -1;
+        cameraFrame.addEffect(autoExposure);
+        app.on('destroy', () => autoExposure.destroy());
+    }
 }
 cameraFrame.update();
 app.on('destroy', () => cameraFrame.destroy());

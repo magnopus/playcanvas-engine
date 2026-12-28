@@ -18,6 +18,7 @@ A baked container is a GLB plus sidecar files:
 - `MAG_meshlets_gpu` (per primitive): one accessor of `meshletData` records, 32 u32 per meshlet (`MESHLET_DATA`). The CPU reads them to build the cut tables; the GPU never holds them whole (see Tables below). The primitive's inline geometry is a placeholder, and the regular glTF mesh path skips it (`handlesPrimitive`). The root block may carry a baked material table (32 u32 per glTF material).
 - `MAG_meshlets_stream` (root): the stream manifest. It holds a binary page table (8 u32 per page), shard blob URIs, root page list, attribute layout, position grid, a fixed page size and an optional `bakeId`.
 - `MAG_texture_streaming` (root and node): texture arrays packed into KTX2 containers with per-(layer, mip) byte ranges, plus per-node lightmap references.
+- `MAG_meshlets_lighting` (root, optional): a sidecar of coarse triangles with the colors of the materials, for tracing light (`SurfaceCacheGiEffect`). The renderer neither loads nor needs it: `MeshletResource#lighting` only holds where it is, and `meshlet-lighting.js` reads it. Its version is separate from that of the bake. Specified in `docs/MAG_meshlets_lighting.md`.
 - `EXT_mesh_gpu_instancing` scatters become one meshlet instance per scatter entry, all sharing one set of pages.
 
 Version checks are strict. The manifest must be version 2, 3 (compact pages) or 4 (compact pages carrying their meshlet records, `PAGE_FLAG_RECORDS`), and the primitive extension version 2. Pages flag their own layout, so assets of different versions share a world. The page size must equal `PAGE_SIZE_BYTES` (64 KiB), because every resource in a world shares one pool of page-sized slots. Mismatches log a "re-bake" error and the resource is dropped. Each streamed page begins with a 48-byte header (`PAGE_MAGIC` 'MPGS', `PAGE_FORMAT_VERSION`).
@@ -132,7 +133,7 @@ Root admission also tests instances against the previous frame's pyramid (`occlu
 
 - `MeshletResidency` (per world). It pins every resource's root pages at load and fetches the playable floor eagerly (`loadFloor`). Each frame it reads back the request marks, queues missing pages, installs arrived pages into free or LRU-evicted slots (at most `maxInstallBytesPerFrame` per frame), and flushes the residency map. Failed streams back off exponentially, and a 404 kills the stream.
 - `MeshletPageFetcher` (per resource). It sorts wanted pages by shard offset and merges them into byte runs (gaps up to 512 KiB, runs up to 16 MiB).
-- `MeshletFetchScheduler` (shared). It caps requests in flight (`maxConcurrentFetches`, raised while `fastLoad` applies before playable) and serves priority classes by share: roots, then pages, then texture tails, then fine mips. It coalesces nearby ranges on one URL, drops requests whose `stillWanted` has turned false, and consults the `ByteCache`.
+- `MeshletFetchScheduler` (shared). It caps requests in flight (`maxConcurrentFetches`, raised while `fastLoad` applies before playable) and serves priority classes by share: roots, then pages, then texture tails, then fine mips. Idle requests, those for lighting proxies, are only sent while nothing else is queued, except for one every three seconds. It coalesces nearby ranges on one URL, drops requests whose `stillWanted` has turned false, and consults the `ByteCache`.
 - `ByteCache` (`src/platform/net`). This is a persistent URL-keyed cache of aligned chunks, so ranges are served once every chunk they touch is stored, with LRU eviction past `maxBytes`. Storage goes through a `ByteStore`: `OpfsByteStore`, `CacheStorageByteStore` or `MemoryByteStore`. The same cache can also back `ResourceLoader#byteCache`.
 
 "Playable" means the roots, the playable floor and the texture tails are resident. The playable floor is the coarsest level of each primitive that is not derived from sloppy (vertex-clustered) simplification (`MESHLET_FLAG_SLOPPY`), plus the pages needed to refine to it.
@@ -214,6 +215,7 @@ The shaders read the world's buffers through typed structs generated from the fi
 | Layout constants | `src/scene/meshlet/constants.js` |
 | Resource, placements | `src/scene/meshlet/meshlet-resource.js`, `meshlet-instance-list.js` |
 | Orchestration | `src/scene/meshlet/meshlet-director-group.js`, `meshlet-director.js`, `meshlet-retention.js` |
+| Lighting proxies | `src/scene/meshlet/meshlet-lighting.js`, traced by `src/extras/effects/surface-cache-gi/surface-cache-meshlets.js` |
 | World GPU state | `src/scene/meshlet/meshlet-world.js`, `meshlet-material-table.js` |
 | Budget split, LOD pressure | `src/scene/meshlet/meshlet-world-budget.js`, `meshlet-budget-manager.js` |
 | Cells, cut tables | `src/scene/meshlet/meshlet-cells.js`, `meshlet-cut-data.js` |

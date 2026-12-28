@@ -26,6 +26,7 @@ examples/assets/meshlets/iss-group-comparison/
 examples/assets/meshlets/jungle*
 examples/assets/meshlets/magoffice_*
 examples/assets/meshlets/minioffice_*
+examples/assets/meshlets/sponza*
 examples/assets/meshlets/zorah*
 node_modules
 npm-debug.log

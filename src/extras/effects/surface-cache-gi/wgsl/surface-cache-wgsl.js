@@ -1,6 +1,7 @@
 import {
-    SC_DEFRAG_WINDOW, SC_LIGHT_RAYS, SC_MATERIAL_SIZE, SC_MATERIAL_TWO_SIDED, SC_MAX_DIRECTIONAL, SC_MAX_PUNCTUAL,
-    SC_PROBE_RAYS
+    SC_AROUND_RAYS, SC_CHANGE_LIGHT, SC_CHANGE_SURFACE, SC_CHANGE_SWITCH, SC_DEFRAG_WINDOW, SC_LIGHT_RAYS, SC_MATERIAL_SIZE,
+    SC_MATERIAL_TWO_SIDED, SC_MAX_CHANGES, SC_MAX_DIRECTIONAL, SC_MAX_PUNCTUAL, SC_PROBE_RAYS,
+    SC_SWITCH_FRAMES
 } from '../constants.js';
 import {
     allocateWGSL, depthWGSL, emissiveWGSL, gridWGSL, lookupWGSL, mathWGSL, patchStructWGSL, patchesWGSL, skyWGSL, traceWGSL, viewWGSL
@@ -14,6 +15,7 @@ import {
 // - evict: removes the patches no longer in demand.
 // - defragment: moves the gaps toward the tail of the ring.
 // - allocate: creates the patches of the surfaces the camera sees, and picks the ray origins.
+// - around: does so for those it would see if it turned.
 // - select: lists the patches to trace rays from.
 // - lights: traces light rays from the punctual lights.
 // - estimate: traces rays from the patches, and accumulates the light they bring back.
@@ -103,6 +105,7 @@ fn main() {
 
     // the selected patches, which the pass selecting them counts
     scSelected[0] = 0u;
+    scSelected[1] = 0u;
     scSelectedArguments[0] = 0u;
     scSelectedArguments[1] = 1u;
     scSelectedArguments[2] = 1u;
@@ -115,8 +118,39 @@ ${gridWGSL}
 ${patchesWGSL(true)}
 var<storage, read_write> scRing: array<atomic<u32>>;
 var<storage, read_write> scLookup: array<u32>;
-// x = the frames a patch stays without being in demand
+// x = the frames a patch stays without being in demand, y = the same as long as there is room
 uniform scEvict: vec4f;
+// x = the part of the light of the sky and the directional lights which changed, y = the number of other changes
+uniform scChanged: vec4f;
+// for each of those, [0] = xyz the center, w = the square of the distance up to which it hardly falls off, [1] = x how
+// much changed for a surface at a distance of 1, y = the kind
+uniform scChanges: array<vec4f, ${SC_MAX_CHANGES * 4}>;
+
+// The most history a patch may keep. The more of its light changed, the less, for the rest of what is gone to fade within
+// a few turns. What changes all the time, such as the light around an object which moves, takes some to not be noisy.
+// After a light was turned on or off, nothing is kept at first, but then the patches are told for as long as its light still
+// bounces between them. They have least turns to average over by then, for that to not show as noise.
+fn scRemembered(position: vec3f, luminance: f32, least: f32) -> f32 {
+    var surfaces = 0.0;
+    var lights = 0.0;
+    var switched = 0.0;
+    for (var i = 0u; i < u32(uniform.scChanged.y); i++) {
+        let center = uniform.scChanges[i * 2u];
+        let change = uniform.scChanges[i * 2u + 1u];
+        let toCenter = center.xyz - position;
+        let part = change.x / (dot(toCenter, toCenter) + center.w);
+        surfaces += select(0.0, part, change.y == ${SC_CHANGE_SURFACE}.0);
+        lights += select(0.0, part, change.y == ${SC_CHANGE_LIGHT}.0);
+        switched += select(0.0, part, change.y == ${SC_CHANGE_SWITCH}.0);
+    }
+    // the light of the patch may still hold what is gone, or not yet what is new
+    lights /= max(max(luminance, lights), 1e-6);
+    switched = switched / max(max(luminance, switched), 1e-6) + uniform.scChanged.x;
+    return min(
+        max(0.25 / max(switched, 1e-6) - 0.2, least),
+        min(max(0.25 / max(lights, 1e-6), 6.0), max(0.25 / max(surfaces, 1e-6), 4.0))
+    );
+}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -134,12 +168,24 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // remove them
     let free = 1.0 - f32(atomicLoad(&scRing[4])) / f32(scRingMask() + 1u);
     let age = uniform.scEvict.x * saturate(free * 2.0) + 2.0;
+    // those the camera never saw are the first to make room
+    let room = saturate((free - select(0.12, 0.05, scPatches[slot].seen != 0u)) * 8.0);
     let cascade = scVirtualCascade(cell);
-    if (f32(scFrame() - scPatches[slot].demand) > age || !scCellInside(scCell(scPatches[slot].position, cascade), cascade)) {
+    if (f32(scFrame() - scPatches[slot].demand) > max(age, uniform.scEvict.y * room) || !scCellInside(scCell(scPatches[slot].position, cascade), cascade)) {
         scPatches[slot].cell = SC_INACTIVE;
         scLookup[cell] = SC_NULL;
     } else {
         atomicAdd(&scRing[5], 1u);
+        if (any(uniform.scChanged.xy > vec2f(0.0))) {
+            let light = scEvaluate(scPatches[slot].filtered, scUnpackNormal(scPatches[slot].normal));
+            let forgot = scPatches[slot].shown.z;
+            let again = forgot > 0.0 && f32(scFrame()) - forgot <= ${SC_SWITCH_FRAMES}.0;
+            let most = scRemembered(scPatches[slot].position, scLuminance(light), select(0.05, 1.0, again));
+            if (most < scPatches[slot].count) {
+                scPatches[slot].count = most;
+                scPatches[slot].shown.z = f32(scFrame());
+            }
+        }
     }
 }
 `;
@@ -195,9 +241,6 @@ ${lookupWGSL(true)}
 ${allocateWGSL}
 ${viewWGSL}
 ${depthWGSL}
-
-// x = the size of a block of pixels, yz = the number of blocks
-uniform scScreenSize: vec4f;
 
 // Element i of a pseudorandom permutation of 0..length (Kensler 2013).
 fn scPermute(index: u32, length: u32, seed: u32) -> u32 {
@@ -280,8 +323,96 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 /**
+ * Traces rays from the camera to all sides, and puts the patches they hit in demand, or creates them. They then gather
+ * light like those the camera sees, only not as fast, so that most of it is there when the camera turns.
+ *
+ * @ignore
+ */
+export const aroundWGSL = /* wgsl */`
+${mathWGSL}
+${gridWGSL}
+${patchesWGSL(true, true)}
+${lookupWGSL(true)}
+${allocateWGSL}
+${traceWGSL(true)}
+${viewWGSL}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
+    scThread = thread;
+    let u = scSequence(scFrame() * ${SC_AROUND_RAYS}u + id.x, 0u);
+    let height = u.x * 2.0 - 1.0;
+    let phi = u.y * 2.0 * SC_PI;
+    let direction = vec3f(vec2f(cos(phi), sin(phi)) * sqrt(max(1.0 - height * height, 0.0)), height);
+    let origin = uniform.scView[0].xyz;
+    let hit = scTrace(origin, direction, SC_FAR, false);
+    if (hit.instance == SC_NO_HIT) {
+        return;
+    }
+    let surface = scGetSurface(hit, origin, direction);
+    if (surface.black) {
+        return;
+    }
+
+    scRandomState = scHash(id.x ^ scHash(scFrame()));
+    let cascade = scCascade(surface.position, scRandom());
+    if (cascade < 0) {
+        return;
+    }
+    let cell = scVirtual(surface.position, surface.normal, cascade);
+    let slot = atomicLoad(&scLookup[cell]);
+    if (slot == SC_NULL) {
+        scAllocate(cell, cascade, surface.position, surface.normal, 0u);
+    } else if (slot != SC_PENDING) {
+        atomicStore(&scPatches[slot - 1u].demand, scFrame());
+        scPatches[slot - 1u].shown.y = f32(scFrame());
+    }
+}
+`;
+
+const SCHEDULE = /* wgsl */`
+// x = the history of the patches at most, y = that of those out of view, z = 1 when nothing in the scene changes,
+// w = the history at which the patches whose rays bring varied light slow down
+uniform scHistory: vec4f;
+
+// the history of patches the camera does not see at which their light is good enough to bounce
+const SC_BOUNCE_HISTORY = 12.0;
+// the history until which the patches the camera sees are noisy when their rays bring varied light
+const SC_NOISY_HISTORY = 128.0;
+
+// The frames from one turn of a patch to trace rays to the next. New patches trace every frame, so that their light
+// settles soon, and the longer they did, the less often. Those with much noise slow down later.
+fn scInterval(count: f32, seen: bool, varied: bool) -> u32 {
+    if (count <= select(8.0, select(32.0, SC_NOISY_HISTORY, varied), seen)) {
+        return 1u;
+    }
+    if (seen && count < select(64.0, uniform.scHistory.w, varied)) {
+        return 2u;
+    }
+    if (seen) {
+        return select(4u, 8u, count >= 512.0);
+    }
+    return select(4u, 8u, uniform.scHistory.z > 0.5 && count >= SC_BOUNCE_HISTORY);
+}
+`;
+
+const NOISY = /* wgsl */`
+// The camera arriving in a dark room is when noise shows the most: there is no history yet, and only few of the rays
+// find the opening the light comes through. So the patches whose rays bring such varied light trace this many times
+// the rays at first, and then half of it until they are not noisy anymore. A thread traces its rays one after the
+// other, so many more would have the whole pass wait for the last few of these patches.
+const SC_NOISY_RAYS = 4.0;
+// the rays all noisy patches of a frame trace, about, for the cost to stay the same when the whole view is new
+const SC_NOISY_BUDGET = 24576.0;
+// The noisy patches there have to be to trace more rays than others, a group of threads. Some small ones are left in any
+// view, and are not worth the wait.
+const SC_NOISY_LEAST = 64u;
+`;
+
+/**
  * Lists the patches to trace rays from this frame. A list keeps the threads of the estimate pass busy,
- * where skipping patches there would leave most of them waiting for the few which trace.
+ * where skipping patches there would leave most of them waiting for the few which trace. For the same reason, the
+ * patches which trace more rays than others are listed apart from them.
  *
  * @ignore
  */
@@ -289,10 +420,12 @@ export const selectWGSL = /* wgsl */`
 ${mathWGSL}
 ${gridWGSL}
 ${patchesWGSL(false)}
+${SCHEDULE}
+${NOISY}
 var<storage, read> scRing: array<u32>;
-// [0] = the number of slots which follow
+// [0] = the number of slots from [2] on, [1] = that of the noisy patches, which are listed backwards from the end
 var<storage, read_write> scSelected: array<atomic<u32>>;
-// the arguments of the passes over them, apart from those the dispatch of this pass reads
+// the arguments of the pass over them, apart from those the dispatch of this pass reads
 var<storage, read_write> scSelectedArguments: array<atomic<u32>>;
 
 @compute @workgroup_size(64)
@@ -302,14 +435,25 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     let slot = (scRing[2] + id.x) & scRingMask();
     let cell = scPatches[slot].cell;
-    if (cell == SC_INACTIVE) {
+    if (cell == SC_INACTIVE || scFrame() - scPatches[slot].demand > SC_RESTING) {
         return;
     }
-    if ((scFrame() + scHash(cell)) % scInterval(scPatches[slot].count, scIsSeen(scPatches[slot].seen)) != 0u) {
+    let count = scPatches[slot].count;
+    let seen = scIsSeen(scPatches[slot].seen);
+    let varied = scIsVaried(scPatches[slot].guideShape);
+    let turn = scFrame() + scHash(cell);
+    let gathers = !seen && scIsAround(scPatches[slot].shown.y) && count < select(32.0, SC_NOISY_HISTORY, varied);
+    if (turn % select(scInterval(count, seen, varied), 2u, gathers) != 0u) {
         return;
     }
-    let index = atomicAdd(&scSelected[0], 1u);
-    atomicStore(&scSelected[index + 1u], slot);
+    // While nothing changes, a patch which only bounces light has a turn after a ray hit it, so those which matter the
+    // most have the most
+    if (uniform.scHistory.z > 0.5 && !seen && !gathers && count >= SC_BOUNCE_HISTORY && scFrame() - scPatches[slot].demand > 8u) {
+        return;
+    }
+    let noisy = seen && count < SC_NOISY_HISTORY && varied;
+    let index = atomicAdd(&scSelected[select(0u, 1u, noisy)], 1u);
+    atomicStore(&scSelected[select(index + 2u, arrayLength(&scSelected) - 1u - index, noisy)], slot);
     if ((index & 63u) == 0u) {
         atomicAdd(&scSelectedArguments[0], 1u);
     }
@@ -461,11 +605,11 @@ ${LIGHT_SAMPLE}
 var<storage, read> scLightSamples: array<ScLightSample>;
 var<storage, read> scSelected: array<u32>;
 
-// x = the rays of each patch, y = the frames of history, z = the largest luminance of a ray,
+// x = the rays of each patch, z = the largest luminance of a ray,
 // w = 1 to allocate patches where the rays hit
 uniform scEstimate: vec4f;
 // x = the number of directional lights, y = 1 when there are light samples, z = the scale of the light
-// the surfaces bounce
+// the surfaces bounce, w = 1 to aim rays at where the light comes from
 uniform scEstimateLights: vec4f;
 // for each directional light, [0] = xyz the direction to it, [1] = xyz its color
 uniform scDirectional: array<vec4f, ${SC_MAX_DIRECTIONAL * 2}>;
@@ -474,15 +618,21 @@ uniform scDirectional: array<vec4f, ${SC_MAX_DIRECTIONAL * 2}>;
 // solid angle it stands for, is projected onto the spherical harmonics, and convolved with the cosine
 // lobe (Ramamoorthi and Hanrahan 2001).
 var<private> scLight: array<vec4f, 3>;
+// the rays the patch traces
+var<private> scRays: f32;
 
 // limits the light of a sample to what a ray over the hemisphere may bring
 fn scLimit(light: vec3f) -> vec3f {
-    let limit = uniform.scEstimate.z * (2.0 * SC_PI) / uniform.scEstimate.x;
+    let limit = uniform.scEstimate.z * (2.0 * SC_PI) / scRays;
     return light * min(limit / max(scLuminance(light), 1e-6), 1.0);
 }
 
-fn scAddLight(value: vec3f, direction: vec3f) {
-    let basis = vec4f(1.0 / (4.0 * SC_PI), direction / (2.0 * SC_PI));
+// The harmonics are off for light from one side: a surface along it gets a quarter of what one facing it does. As the
+// normal is known, the linear part is moved along it to where it gives what the cosine does.
+fn scAddLight(value: vec3f, direction: vec3f, normal: vec3f) {
+    let cosine = dot(direction, normal);
+    let linear = direction * 2.0 + normal * (4.0 * max(cosine, 0.0) - 1.0 - 2.0 * cosine);
+    let basis = vec4f(1.0, linear) / (4.0 * SC_PI);
     scLight[0] += value.r * basis;
     scLight[1] += value.g * basis;
     scLight[2] += value.b * basis;
@@ -578,31 +728,144 @@ const SC_STAGE_LAMP = 3;
 // whether a directional light reaches the patch
 const SC_STAGE_VISIBILITY = 4;
 
+// The directions of the aimed rays: a von Mises-Fisher distribution around an axis, the narrower the sharper.
+//
+// This is the Markov chain path guiding of Alber et al. 2025, with the patches as its grid. Each patch holds a single
+// lobe, and picks one from its own and those of patches around it by the light they bring. A ray which brings light
+// moves the lobe, or replaces it when the ray was not aimed, the more likely the more light it brings compared to the
+// lobes. So bright and small openings, which uniform rays rarely hit, spread from patch to patch once one ray found them.
+struct ScLobe {
+    axis: vec3f,
+    sharpness: f32
+}
+
+// The lobes a patch picks from, its own and those of patches around, how many patches away they are at most, and how much
+// it prefers its own.
+const SC_LOBES = 5;
+const SC_LOBE_REACH = 2.5;
+const SC_LOBE_OWN = 16.0;
+// The light of the faintest lobe. Less loses its precision, and an invalid lobe would spread through the cache.
+const SC_LOBE_LIGHT = 1e-8;
+
+fn scGetLobe(guide: vec4f, shape: vec4f, origin: vec3f) -> ScLobe {
+    // few samples tell little about how narrow it is
+    let samples = shape.y * shape.y;
+    let cosine = clamp(samples * shape.x / (samples + 0.1), 0.0, 0.9995);
+    let toPoint = guide.xyz - origin;
+    // Banerjee et al. 2005
+    let sharpness = cosine * (3.0 - cosine * cosine) / (1.0 - cosine * cosine);
+    return ScLobe(toPoint / max(length(toPoint), 1e-6), max(sharpness, 0.01));
+}
+
+// the probability density of a direction, by the solid angle
+fn scLobeDensity(lobe: ScLobe, direction: vec3f) -> f32 {
+    let k = lobe.sharpness;
+    return k / (2.0 * SC_PI * (1.0 - exp(-2.0 * k))) * exp(k * (dot(lobe.axis, direction) - 1.0));
+}
+
+fn scLobeDirection(lobe: ScLobe, u: vec2f) -> vec3f {
+    let k = lobe.sharpness;
+    let cosine = clamp(1.0 + log(max(u.x + (1.0 - u.x) * exp(-2.0 * k), 1e-20)) / k, -1.0, 1.0);
+    let sine = sqrt(max(1.0 - cosine * cosine, 0.0));
+    let phi = u.y * 2.0 * SC_PI;
+    let tangent = scTangent(lobe.axis);
+    return normalize(tangent * (cos(phi) * sine) + cross(lobe.axis, tangent) * (sin(phi) * sine) + lobe.axis * cosine);
+}
+
+${SCHEDULE}
+${NOISY}
 // The steps the rays take before the threads which are done with theirs continue.
 const SC_STEPS = 24u;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) thread: u32) {
     scThread = thread;
-    if (id.x >= scSelected[0]) {
+    // the noisy patches are processed after the others, in groups of their own
+    let start = (scSelected[0] + 63u) & ~63u;
+    let noisy = id.x >= start;
+    if (select(id.x >= scSelected[0], id.x - start >= scSelected[1], noisy)) {
         return;
     }
-    let slot = scSelected[id.x + 1u];
+    let slot = scSelected[select(id.x + 2u, arrayLength(&scSelected) - 1u - (id.x - start), noisy)];
     let cell = scPatches[slot].cell;
     let normal = scUnpackNormal(scPatches[slot].normal);
     let size = scCellSize(scVirtualCascade(cell));
-    let origin = scPatches[slot].position + normal * (size * 0.02);
+    // above the surface the camera sees, and that the rays do. Not by more than a part of the patch, as light
+    // would leak through what is that thin
+    let origin = scPatches[slot].position + normal * max(size * 0.02, min(uniform.scWorldEmissive.z, size * 0.2));
     let seen = scIsSeen(scPatches[slot].seen);
+    let around = scIsAround(scPatches[slot].shown.y);
     let seed = scHash(cell);
     scRandomState = scHash(seed ^ scHash(scFrame()));
 
-    let rays = u32(uniform.scEstimate.x);
+    var rays = u32(uniform.scEstimate.x);
+    if (noisy && scSelected[1] >= SC_NOISY_LEAST) {
+        let more = uniform.scEstimate.x * SC_NOISY_RAYS * mix(1.0, 0.5, saturate(scPatches[slot].count / 32.0));
+        rays = max(rays, u32(min(more, min(SC_NOISY_BUDGET / f32(scSelected[1]), 64.0)) + 0.5));
+    }
+    scRays = f32(rays);
     let lights = i32(uniform.scEstimateLights.x);
     let tangent = scTangent(normal);
     let bitangent = cross(normal, tangent);
     let fallback = scEvaluate(scPatches[slot].filtered, normal) * uniform.scEstimateLights.z;
     // the times the patch had its turn, so far
-    let turn = (scFrame() + seed) / scInterval(scPatches[slot].count, seen);
+    let turn = (scFrame() + seed) / scInterval(scPatches[slot].count, seen, scIsVaried(scPatches[slot].guideShape));
+
+    // The lobes to aim half of the rays with: the own one, and those of patches around it, which may be writing theirs.
+    // That does no harm: whatever the lobes are, the light is divided by their density
+    let ownGuide = scPatches[slot].guide;
+    var nextGuide = ownGuide;
+    var nextShape = scPatches[slot].guideShape;
+    var guides: array<vec4f, SC_LOBES>;
+    var shapes: array<vec4f, SC_LOBES>;
+    var lobes: array<ScLobe, SC_LOBES>;
+    // the part of the rays which each lobe aims
+    var shares: array<f32, SC_LOBES>;
+    var picked = 0;
+    var guideLight = 0.0;
+    var aimed = 0u;
+    if (uniform.scEstimateLights.w > 0.5 && rays > 1u) {
+        var total = 0.0;
+        for (var i = 0; i < SC_LOBES; i++) {
+            var other = slot;
+            if (i > 0) {
+                let offset = (vec2f(scRandom(), scRandom()) * 2.0 - 1.0) * SC_LOBE_REACH * size;
+                let found = scFind(scPatches[slot].position + tangent * offset.x + bitangent * offset.y, normal, scVirtualCascade(cell));
+                if (found == 0u || found - 1u == slot) {
+                    continue;
+                }
+                other = found - 1u;
+            }
+            let guide = scPatches[other].guide;
+            let shape = scPatches[other].guideShape;
+            guideLight += guide.w / f32(SC_LOBES);
+            // Where the light comes from all over, the even spread of the uniform rays leaves less noise. Told by the
+            // patch of the lobe, as this one may not have found the light yet
+            if (!scIsVaried(shape) || guide.w <= SC_LOBE_LIGHT || shape.y <= 0.0 || distance(guide.xyz, origin) <= size * 0.01) {
+                continue;
+            }
+            // by their samples too, as the first ones say little, and rather the own one: an opening is in another
+            // direction from the patches around when what is behind it is far
+            shares[i] = guide.w * shape.y * select(1.0, SC_LOBE_OWN, i == 0);
+            total += shares[i];
+            guides[i] = guide;
+            shapes[i] = shape;
+            lobes[i] = scGetLobe(guide, shape, origin);
+            if (scRandom() * total < shares[i]) {
+                picked = i;
+            }
+        }
+        if (total > 0.0) {
+            aimed = rays / 2u;
+            for (var i = 0; i < SC_LOBES; i++) {
+                shares[i] /= total;
+            }
+        }
+    }
+    let uniformRays = rays - aimed;
+    let lobe = lobes[picked];
+    // what a uniform ray brings, and its square
+    var brings = vec2f(0.0);
 
     // The lamps and the light samples. The picks of the lamps are spread evenly over the frames, so each lamp
     // gets its share of them, which leaves little noise to their light, so it is not limited. A single ray
@@ -610,7 +873,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     var sample = ScEmissiveSample(vec3f(0.0), normal, 0.0);
     if (uniform.scWorldEmissive.x > 0.5) {
         let pick = f32((scHash(seed) + turn * 2654435769u) >> 8u) / 16777216.0;
-        sample = scSampleEmissive(origin, normal, pick, f32(rays));
+        sample = scSampleEmissive(origin, normal, pick, scRays);
     }
     if (uniform.scEstimateLights.y > 0.5) {
         let reflected = scSampleReflected(origin, normal, size * 0.5);
@@ -623,8 +886,15 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     }
 
     // Patches the camera does not see are updated less often, and their noise averages out over the rays
-    // hitting them, so they keep a shorter history. The light of later bounces builds up sooner for it
-    var count = min(scPatches[slot].count + 1.0, select(min(uniform.scEstimate.y, SC_UNSEEN_HISTORY), uniform.scEstimate.y, seen));
+    // hitting them, so they keep a shorter history. The light of later bounces builds up sooner for it. Not those it
+    // saw recently: few pixels show the small ones, so they are only seen now and then, and would stay noisy
+    let lastSeen = scPatches[slot].seen;
+    let keepsHistory = around || (lastSeen != 0u && scFrame() - lastSeen < SC_RECENTLY_SEEN);
+    // counts less than there were, which slowly forgets the first turns: the patches the rays hit were new as well
+    let turns = select(1.0, 0.6, scPatches[slot].count > 16.0);
+    // while nothing changes, a longer history from when the camera saw the patch stays valid
+    let unseenHistory = select(uniform.scHistory.y, max(uniform.scHistory.y, scPatches[slot].count), uniform.scHistory.z > 0.5);
+    var count = min(scPatches[slot].count + turns, select(unseenHistory, uniform.scHistory.x, keepsHistory));
     var stats = scPatches[slot].stats;
     // The shadows of the directional lights move slower than the light converges, so the patches the
     // camera sees skip most of these rays. The others are updated rarely enough as it is
@@ -638,8 +908,12 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     ray.done = true;
     var stage = SC_STAGE_START;
     var gathered = 0u;
+    var rayLength = 0.0;
     var index = 0;
     var direction = vec3f(0.0);
+    var isAimed = false;
+    // the rays by the solid angle, in the direction
+    var density = 1.0;
     var surface: ScSurface;
     var cached: ScCached;
     loop {
@@ -647,6 +921,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
             // what the ray brought
             let missed = ray.hit.instance == SC_NO_HIT;
             if (stage == SC_STAGE_GATHER) {
+                rayLength = ray.hit.t;
                 index = lights;
                 surface.albedo = vec3f(0.0);
                 surface.emissive = vec3f(0.0);
@@ -655,8 +930,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 } else {
                     surface = scGetSurface(ray.hit, origin, direction);
                     if (!surface.black) {
-                        surface.emissive *= 1.0 - scEmissiveWeight(f32(rays), ray.hit.t * ray.hit.t, -dot(surface.normal, direction), surface.lampArea);
-                        cached = scGetCached(surface, seen, fallback);
+                        surface.emissive *= 1.0 - scEmissiveWeight(scRays, ray.hit.t * ray.hit.t, -dot(surface.normal, direction), surface.lampArea);
+                        cached = scGetCached(surface, seen || around, fallback);
                         index = 0;
                     }
                 }
@@ -667,7 +942,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 index++;
             } else if (stage == SC_STAGE_LAMP) {
                 if (missed) {
-                    scAddLight(sample.light, sample.direction);
+                    scAddLight(sample.light, sample.direction, normal);
                 }
             } else if (stage == SC_STAGE_VISIBILITY) {
                 stats[index + 2] = mix(stats[index + 2], select(0.0, 1.0, missed), visibilityRate);
@@ -687,33 +962,85 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                         continue;
                     }
                     stage = SC_STAGE_SHADOW;
-                    scStartRay(&ray, surface.position + surface.normal * (scCellSize(0) * 0.02), toLight, SC_FAR, true);
+                    scStartRay(&ray, surface.position + surface.normal * (scCellSize(0) * 0.02), toLight, SC_FAR, true, false);
                     break;
                 }
                 if (ray.done) {
                     let value = surface.albedo * cached.light + surface.emissive;
-                    scAddLight(scLimit(value * (2.0 * SC_PI / f32(rays))), direction);
+                    let light = scLimit(value / density);
+                    scAddLight(light, direction, normal);
+
+                    // the density makes these the same whether the ray was aimed or not
+                    let radiance = scLuminance(value);
+                    brings += vec2f(radiance, radiance * radiance * 2.0 * SC_PI) / density;
+                    if (uniform.scEstimateLights.w > 0.5) {
+                        // teach the lobe
+                        let brought = scLuminance(light) * dot(direction, normal) * scRays;
+                        if (brought > SC_LOBE_LIGHT && scRandom() * guideLight < brought) {
+                            var previous = vec4f(0.0);
+                            var previousShape = vec4f(0.0);
+                            var axis = direction;
+                            // a uniform ray within the lobe is as good a sample of it
+                            if (isAimed || (aimed > 0u && scLobeDensity(lobe, direction) > 1.0 / (2.0 * SC_PI))) {
+                                previous = guides[picked];
+                                previousShape = shapes[picked];
+                                axis = lobe.axis;
+                            }
+                            let samples = min(previousShape.y + 1.0, 64.0);
+                            let rate = max(1.0 / samples, 0.05);
+                            let total = mix(previous.w, brought, rate);
+                            // the sky is not infinitely far, for the mean of the points to stay precise
+                            let point = origin + direction * min(rayLength, size * 256.0);
+                            nextGuide = vec4f(mix(previous.xyz * previous.w, point * brought, rate) / total, total);
+                            nextShape = vec4f(mix(previousShape.x * previous.w, dot(direction, axis) * brought, rate) / total, samples, nextShape.zw);
+                        } else if (isAimed && picked == 0) {
+                            // forget where no light comes from anymore
+                            nextGuide.w = mix(ownGuide.w, brought, 0.05);
+                        }
+                    }
                 }
             }
 
             // The sky, the directional lights and the emissive surfaces, by rays over the hemisphere. Uniform,
-            // as projecting the light onto the spherical harmonics involves no cosine
+            // as projecting the light onto the spherical harmonics involves no cosine, but for the aimed ones
             if (ray.done && stage < SC_STAGE_LAMP) {
-                if (gathered < rays) {
-                    let u = scSequence(turn * rays + gathered, seed);
-                    let sine = sqrt(max(1.0 - u.x * u.x, 0.0));
-                    let phi = u.y * 2.0 * SC_PI;
-                    direction = tangent * (cos(phi) * sine) + bitangent * (sin(phi) * sine) + normal * u.x;
+                var above = false;
+                while (gathered < rays && !above) {
+                    isAimed = gathered >= uniformRays;
+                    if (isAimed) {
+                        direction = scLobeDirection(lobe, vec2f(scRandom(), scRandom()));
+                    } else {
+                        var u = scSequence(turn * rays + gathered, seed);
+                        if (aimed > 0u) {
+                            // The sequence avoids where its last points were, which is what the lobe learned from.
+                            // Weighted by the density of the lobe, that would add light
+                            u = vec2f(scRandom(), scRandom());
+                        }
+                        let sine = sqrt(max(1.0 - u.x * u.x, 0.0));
+                        let phi = u.y * 2.0 * SC_PI;
+                        direction = tangent * (cos(phi) * sine) + bitangent * (sin(phi) * sine) + normal * u.x;
+                    }
                     gathered++;
+                    // the lobe may reach below the surface, where no light comes from
+                    above = dot(direction, normal) > 0.0;
+                }
+                if (above) {
+                    // both kinds of rays may take any direction, so each counts by the density of both together
+                    density = f32(uniformRays) / (2.0 * SC_PI);
+                    for (var i = 0; i < SC_LOBES && aimed > 0u; i++) {
+                        if (shares[i] > 0.0) {
+                            density += f32(aimed) * shares[i] * scLobeDensity(lobes[i], direction);
+                        }
+                    }
                     stage = SC_STAGE_GATHER;
-                    scStartRay(&ray, origin, direction, SC_FAR, false);
+                    scStartRay(&ray, origin, direction, SC_FAR, false, true);
                 } else {
                     stage = SC_STAGE_LAMP;
                     index = 0;
                     if (any(sample.light > vec3f(0.0))) {
                         // the ray stops right before the lamp, for the socket or the shade around it to cast
                         // its shadow
-                        scStartRay(&ray, origin, sample.direction, sample.distance * 0.9999, true);
+                        scStartRay(&ray, origin, sample.direction, sample.distance * 0.9999, true, true);
                     }
                 }
             }
@@ -725,7 +1052,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 for (; index < min(lights, 2) && updateVisibility; index++) {
                     let toLight = uniform.scDirectional[index * 2].xyz;
                     if (dot(normal, toLight) > 0.0) {
-                        scStartRay(&ray, origin, toLight, SC_FAR, true);
+                        scStartRay(&ray, origin, toLight, SC_FAR, true, true);
                         break;
                     }
                     stats[index + 2] = mix(stats[index + 2], 0.0, visibilityRate);
@@ -749,8 +1076,19 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
 
     let light = scPatches[slot].light;
     let mean = scLuminance(vec3f(light[0].x, light[1].x, light[2].x));
-    let noise = sqrt(stats.y * rate / (2.0 - rate));
-    if (count > 12.0 && abs(stats.x - mean) > 3.0 * noise + 0.02 * mean) {
+    var noise = sqrt(stats.y * rate / (2.0 - rate));
+    var certainty = 3.0;
+    let changed = scPatches[slot].shown.z > 0.0 && f32(scFrame()) - scPatches[slot].shown.z < 128.0;
+    if (uniform.scHistory.z > 0.5 && !changed) {
+        // Nothing should change, so this only looks for what the scene does not tell, such as a sky drawn anew. The
+        // variance is often underestimated until a ray finds a small opening, which would start the history over each
+        // time, so it is taken from how much the rays vary as well
+        let moments = nextShape.zw;
+        noise = max(noise, mean * sqrt(max(moments.y / max(moments.x * moments.x, 1e-20) - 1.0, 0.0) / scRays * rate / (2.0 - rate)));
+        certainty = 5.0;
+    }
+    // what is left in the dark fades forever
+    if (count > 12.0 && abs(stats.x - mean) > certainty * noise + 0.02 * mean + 1e-7) {
         count = max(count * 0.6, 6.0);
     }
     let blend = 1.0 / count;
@@ -761,6 +1099,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     );
     scPatches[slot].count = count;
     scPatches[slot].stats = stats;
+    scPatches[slot].guide = nextGuide;
+    scPatches[slot].guideShape = vec4f(nextShape.xy, mix(nextShape.zw, brings, max(1.0 / count, 0.05)));
 }
 `;
 
@@ -770,6 +1110,32 @@ ${gridWGSL}
 ${patchesWGSL(true)}
 ${lookupWGSL(false)}
 var<storage, read> scRing: array<u32>;
+// x = the rays of each patch
+uniform scEstimate: vec4f;
+
+// How alike the light of two patches is, 0-1. Next to each other on a plane they differ this much only when something
+// between them stops the light, such as a wall on a floor. Until the light settled it can also be noise.
+fn scSimilar(a: f32, b: f32, count: f32) -> f32 {
+    let ratio = log((a + 1e-4) / (b + 1e-4)) * saturate(count / 32.0);
+    return exp(-ratio * ratio);
+}
+
+// The sum of the constant and the linear part along the normal is the light a patch gets, see scAddLight, but where
+// the light is focused, scEvaluate takes a narrower lobe. This moves the linear part further, for that to give the same.
+fn scFocus(sh: vec4f, normal: vec3f) -> vec4f {
+    let light = max(sh.x + dot(sh.yzw, normal), 0.0);
+    var focused = sh;
+    if (length(sh.yzw) <= sh.x) {
+        return sh;
+    }
+    for (var i = 0; i < 4; i++) {
+        let value = scEvaluateChannel(focused, normal);
+        let step = sh.x * 0.05;
+        let slope = (scEvaluateChannel(vec4f(focused.x, focused.yzw + normal * step), normal) - value) / step;
+        focused += vec4f(0.0, normal * clamp((light - value) / max(slope, 0.25), -sh.x, sh.x));
+    }
+    return focused;
+}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -778,7 +1144,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     let slot = (scRing[2] + id.x) & scRingMask();
     let cell = scPatches[slot].cell;
-    if (cell == SC_INACTIVE || scPatches[slot].count < 1.0) {
+    if (cell == SC_INACTIVE || scPatches[slot].count < 1.0 || scFrame() - scPatches[slot].demand > SC_RESTING) {
+        return;
+    }
+    // the camera would notice steps, but the others have new light every fourth frame at most, except for the first ones
+    let skips = scPatches[slot].count >= 8.0 && !scIsSeen(scPatches[slot].seen);
+    if (skips && ((scFrame() + scHash(cell)) & 3u) != 0u) {
         return;
     }
     let cascade = scVirtualCascade(cell);
@@ -791,12 +1162,29 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let own = scPatches[slot].light;
     var sum = own;
     var total = 1.0;
+    let luminance = scLuminance(vec3f(own[0].x, own[1].x, own[2].x));
+    // the luminance of the brightest three patches, and the number of those around
+    var brightest = vec3f(luminance, 0.0, 0.0);
+    var around = 0;
+    // the light to share, see below
+    let history = scPatches[slot].count;
+    let varied = scIsVaried(scPatches[slot].guideShape);
+    var spread = own;
+    var spreadMean = scPatches[slot].stats.x;
+    var spreadTotal = 1.0;
     for (var i = 0; i < 9; i++) {
         let offset = vec2f(f32(i % 3 - 1), f32(i / 3 - 1));
         if (i == 4) {
             continue;
         }
-        let found = scFind(position + (tangent * offset.x + bitangent * offset.y) * size, normal, cascade);
+        // The normals of a surface can be on both sides of a border between two directions of the patches. Those of the
+        // other direction are only looked at for what follows the blend
+        let across = tangent * offset.x + bitangent * offset.y;
+        var found = scFind(position + across * size, normal, cascade);
+        let blends = found != 0u && found - 1u != slot;
+        for (var side = -1.0; side < 2.0 && (found == 0u || found - 1u == slot); side += 2.0) {
+            found = scFind(position + across * size, normalize(normal + across * (0.3 * side)), cascade);
+        }
         if (found == 0u || found - 1u == slot) {
             continue;
         }
@@ -806,21 +1194,82 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let otherNormal = scUnpackNormal(scPatches[other].normal);
         let plane = abs(dot(scPatches[other].position - position, normal)) / size;
         let count = scPatches[other].count;
-        let weight = exp(-0.5 * dot(offset, offset)) * exp(-4.0 * plane * plane) * pow(saturate(dot(normal, otherNormal)), 8.0) * count / (count + 4.0);
         let light = scPatches[other].light;
+        let coplanar = exp(-0.5 * dot(offset, offset)) * exp(-4.0 * plane * plane) * pow(saturate(dot(normal, otherNormal)), 8.0) * count / (count + 4.0);
+        let otherLuminance = scLuminance(vec3f(light[0].x, light[1].x, light[2].x));
+        // not those on another surface close behind this one, such as inside of a beam, where it is dark
+        if (coplanar > 0.02 && plane < 0.4) {
+            around++;
+            if (otherLuminance > brightest.x) {
+                brightest = vec3f(otherLuminance, brightest.xy);
+            } else if (otherLuminance > brightest.y) {
+                brightest = vec3f(brightest.x, otherLuminance, brightest.y);
+            } else {
+                brightest.z = max(brightest.z, otherLuminance);
+            }
+        }
+        if (!blends) {
+            continue;
+        }
+        if (varied || scIsVaried(scPatches[other].guideShape)) {
+            // the longer history knows better
+            let part = coplanar * scSimilar(luminance, otherLuminance, min(count, history) * 4.0) * 2.0 * count / (count + history);
+            spread[0] += light[0] * part;
+            spread[1] += light[1] * part;
+            spread[2] += light[2] * part;
+            spreadMean += scPatches[other].stats.x * part;
+            spreadTotal += part;
+        }
+        let weight = coplanar * scSimilar(luminance, otherLuminance, min(count, history));
         sum[0] += light[0] * weight;
         sum[1] += light[1] * weight;
         sum[2] += light[2] * weight;
         total += weight;
     }
 
-    let blend = max(1.0 / scPatches[slot].count, 0.15);
+    // Where only few rays find the light, patches next to each other start out with very different light. So the new ones
+    // share theirs, frame by frame with patches further away. This ends long before their history does, which then is
+    // that of their own rays.
+    let settled = history / 12.0;
+    let share = 0.5 / (1.0 + settled * settled * settled);
+    scPatches[slot].light = array<vec4f, 3>(
+        mix(own[0], spread[0] / spreadTotal, share),
+        mix(own[1], spread[1] / spreadTotal, share),
+        mix(own[2], spread[2] / spreadTotal, share)
+    );
+    // or it would look as if the light changed
+    scPatches[slot].stats.x = mix(scPatches[slot].stats.x, spreadMean / spreadTotal, share);
+
+    var blend = max(1.0 / history, select(0.15, 0.48, skips));
+    let forgot = scPatches[slot].shown.z;
+    if (forgot > 0.0 && f32(scFrame()) - forgot < 16.0 && scIsSeen(scPatches[slot].seen)) {
+        // fades over to the new light, which is noisy at first
+        blend = min(blend, 0.4);
+    }
     let previous = scPatches[slot].filtered;
     scPatches[slot].filtered = array<vec4f, 3>(
-        mix(previous[0], sum[0] / total, blend),
-        mix(previous[1], sum[1] / total, blend),
-        mix(previous[2], sum[2] / total, blend)
+        mix(previous[0], scFocus(sum[0] / total, normal), blend),
+        mix(previous[1], scFocus(sum[1] / total, normal), blend),
+        mix(previous[2], scFocus(sum[2] / total, normal), blend)
     );
+
+    // One of the first rays of a patch finding a small and bright opening makes it far brighter than it is, and it then
+    // stands out as a bright square until it settles. So a patch is not shown much brighter than the third brightest
+    // here, or the second one of few, until its history proves that it is. Two of them often are bright for the same
+    // reason. All of the light still bounces, as a room may be lit by a single patch the sun shines on.
+    var part = 1.0;
+    if (around > 0) {
+        let filtered = scPatches[slot].filtered;
+        let most = max(select(brightest.y, brightest.z, around >= 3), 1e-4) * (1.0 + scPatches[slot].count / 64.0);
+        part = min(most / max(scLuminance(vec3f(filtered[0].x, filtered[1].x, filtered[2].x)), 1e-20), 1.0);
+
+        // or as far as its own rays agree on how bright it is
+        let moments = scPatches[slot].guideShape.zw;
+        let variance = max(moments.y / max(moments.x * moments.x, 1e-20) - 1.0, 0.0);
+        part = max(part, saturate(1.0 - 3.0 * sqrt(variance / (uniform.scEstimate.x * history))));
+    }
+    // it disappears at once, and comes back slowly
+    scPatches[slot].shown.x = min(mix(scPatches[slot].shown.x, part, max(1.0 / scPatches[slot].count, 0.1)), part);
 }
 `;
 
@@ -836,9 +1285,14 @@ ${lookupWGSL(false)}
 ${viewWGSL}
 ${depthWGSL}
 
-// x = the size of a block of pixels, yz = the number of blocks
-uniform scScreenSize: vec4f;
 var scScreenOut: texture_storage_2d_array<rgba16float, write>;
+
+// the light of a patch, without what is likely noise
+fn scShown(slot: u32) -> array<vec4f, 3> {
+    let light = scPatches[slot].filtered;
+    let part = scPatches[slot].shown.x;
+    return array<vec4f, 3>(light[0] * part, light[1] * part, light[2] * part);
+}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -870,6 +1324,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let cascade = scCascade(position, dither);
         if (cascade >= 0) {
             let size = scCellSize(cascade);
+
+            // the light at the pixel itself. That of the patches around may be of the other side of a wall
+            let own = scFind(position, normal, cascade);
+            var luminance = 0.0;
+            if (own != 0u) {
+                let light = scShown(own - 1u);
+                luminance = scLuminance(vec3f(light[0].x, light[1].x, light[2].x));
+            }
             for (var i = 0; i < 5; i++) {
                 let radius = sqrt((f32(i) + dither) / 5.0);
                 let angle = f32(i) * 2.39996 + dither * 2.0 * SC_PI;
@@ -882,8 +1344,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 }
                 let plane = dot(scPatches[found - 1u].position - position, normal) / size;
                 let facing = saturate(dot(scUnpackNormal(scPatches[found - 1u].normal), normal));
-                let weight = (exp(-4.0 * plane * plane) + 1e-3) * (facing * facing * facing * facing + 1e-3);
-                let light = scPatches[found - 1u].filtered;
+                let light = scShown(found - 1u);
+                var weight = (exp(-4.0 * plane * plane) + 1e-3) * (facing * facing * facing * facing + 1e-3);
+                if (own != 0u) {
+                    let ratio = log((scLuminance(vec3f(light[0].x, light[1].x, light[2].x)) + 1e-4) / (luminance + 1e-4));
+                    weight *= exp(-ratio * ratio) + 1e-3;
+                }
                 sum[0] += light[0] * weight;
                 sum[1] += light[1] * weight;
                 sum[2] += light[2] * weight;
@@ -892,7 +1358,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             if (total == 0.0) {
                 let found = scFindCoarse(position, normal, cascade);
                 if (found != 0u) {
-                    sum = scPatches[found - 1u].filtered;
+                    sum = scShown(found - 1u);
                     total = 1.0;
                 }
             }
@@ -1094,60 +1560,112 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
  * @ignore
  */
 export const litGiWGSL = /* wgsl */`
-// x = the size of a block of pixels, y = the intensity, z = how much the reflections follow the light
+// x = the intensity, y = how much the reflections follow the light, z = the distance along each axis at which the
+// light has made way for the ambient light, or 0 when it does not
 uniform scLit: vec4f;
+// xy = the number of low resolution pixels the view spans, z = the offset of their centers
+uniform scLitSize: vec4f;
 var scScreen: texture_2d_array<f32>;
+var scScreenSampler: sampler;
 ${viewWGSL}
 ${mathWGSL}
 
 var<private> dScReflectionOcclusion: f32 = 1.0;
 // the light at the pixel, and how much of it the reflections take, 0 when there is none
 var<private> dScLight: array<vec4f, 3>;
+var<private> dScTotal: f32 = 0.0;
 var<private> dScReflectionWeight: f32 = 0.0;
+
+// how well the surface of a low resolution pixel fits the one being lit, 0-1
+fn scGuideFit(q: vec2i, guide: vec4f, worldNormal: vec3f, tolerance: f32) -> f32 {
+    let normal = scOctDecode(guide.xy);
+    let position = scViewPosition((vec2f(q) + 0.5) / vec2f(textureDimensions(scScreen)), guide.z);
+    let plane = dot(vPositionW - position, normal) / tolerance;
+    return select(0.0, exp(-plane * plane) * pow(saturate(dot(normal, worldNormal)), 4.0), guide.w > 0.0);
+}
+
+fn scAddTexel(q: vec2i, weight: f32) {
+    dScLight[0] += textureLoad(scScreen, q, 0, 0) * weight;
+    dScLight[1] += textureLoad(scScreen, q, 1, 0) * weight;
+    dScLight[2] += textureLoad(scScreen, q, 2, 0) * weight;
+    dScTotal += weight;
+}
 
 fn modifyAmbient(ambient: vec3f, worldNormal: vec3f) -> vec3f {
     let size = vec2i(textureDimensions(scScreen));
-    let block = uniform.scLit.x;
-    let p = (pcPosition.xy - floor(block * 0.5) - 0.5) / block;
+
+    // where the view the light was gathered for saw the surface
+    let toSurface = vPositionW - uniform.scView[0].xyz;
+    let z = max(dot(toSurface, uniform.scView[1].xyz), 1e-4);
+    let right = uniform.scView[2];
+    let up = uniform.scView[3];
+    let lateral = vec2f(dot(toSurface, right.xyz) / dot(right.xyz, right.xyz), dot(toSurface, up.xyz) / dot(up.xyz, up.xyz));
+    let ndc = lateral / select(z, 1.0, uniform.scView[1].w > 0.5) - vec2f(right.w, up.w);
+    let p = clamp((ndc * vec2f(0.5, -0.5) + 0.5) * uniform.scLitSize.xy - uniform.scLitSize.z, vec2f(-1.0), vec2f(size));
     let base = floor(p);
     let f = p - base;
-    let z = dot(vPositionW - uniform.scView[0].xyz, uniform.scView[1].xyz);
 
-    var sum = array<vec4f, 3>(vec4f(0.0), vec4f(0.0), vec4f(0.0));
-    var total = 0.0;
+    var fits = 0.0;
+    var weights = vec4f(0.0);
     for (var i = 0; i < 4; i++) {
         let corner = vec2i(i & 1, i >> 1u);
         let q = clamp(vec2i(base) + corner, vec2i(0), size - 1);
-        let guide = textureLoad(scScreen, q, 3, 0);
-        if (guide.w <= 0.0) {
-            continue;
-        }
         let bilinear = mix(1.0 - f, f, vec2f(corner));
-        let normal = scOctDecode(guide.xy);
-        let position = scViewPosition((vec2f(q) + 0.5) / vec2f(size), guide.z);
-        let plane = dot(vPositionW - position, normal) / (0.01 * z);
-        let fit = exp(-plane * plane) * pow(saturate(dot(normal, worldNormal)), 4.0);
+        let guide = textureLoad(scScreen, q, 3, 0);
+        let fit = scGuideFit(q, guide, worldNormal, 0.01 * z);
 
         // a surface none of them fits still takes their light, rather than that of the open sky
-        let weight = (bilinear.x * bilinear.y + 1e-3) * (fit + 1e-4);
-        sum[0] += textureLoad(scScreen, q, 0, 0) * weight;
-        sum[1] += textureLoad(scScreen, q, 1, 0) * weight;
-        sum[2] += textureLoad(scScreen, q, 2, 0) * weight;
-        total += weight;
-    }
-    if (total <= 0.0) {
-        return ambient;
+        weights[i] = select(0.0, (bilinear.x * bilinear.y + 1e-3) * (fit + 1e-4), guide.w > 0.0);
+        fits += bilinear.x * bilinear.y * fit;
     }
 
-    let scale = uniform.scLit.y / total;
-    dScLight = array<vec4f, 3>(sum[0] * scale, sum[1] * scale, sum[2] * scale);
-    dScReflectionWeight = uniform.scLit.z;
+    // the sampler blends the light of the two texels of each row, which takes half of the reads
+    dScTotal = dot(weights, vec4f(1.0));
+    if (dScTotal > 0.0) {
+        let rows = vec2f(weights.x + weights.y, weights.z + weights.w);
+        let across = weights.yw / max(rows, vec2f(1e-9));
+        let first = (base + vec2f(across.x, 0.0) + 0.5) / vec2f(size);
+        let second = (base + vec2f(across.y, 1.0) + 0.5) / vec2f(size);
+        for (var i = 0; i < 3; i++) {
+            dScLight[i] = textureSampleLevel(scScreen, scScreenSampler, first, i, 0.0) * rows.x +
+                textureSampleLevel(scScreen, scScreenSampler, second, i, 0.0) * rows.y;
+        }
+    }
+
+    // something else was in front of the surface, or it was out of view. Often the same surface is found
+    // a bit further.
+    if (fits < 0.02) {
+        for (var i = 0; i < 8 && fits < 0.02; i++) {
+            let distance = select(20, 6, i < 4) * select(-1, 1, (i & 1) == 0);
+            let q = vec2i(base) + select(vec2i(0, distance), vec2i(distance, 0), (i & 2) == 0);
+            if (all(q >= vec2i(0)) && all(q < size)) {
+                let fit = scGuideFit(q, textureLoad(scScreen, q, 3, 0), worldNormal, 0.02 * z);
+                if (fit > 0.1) {
+                    scAddTexel(q, fit);
+                    fits = fit;
+                }
+            }
+        }
+    }
+
+    // The light fades out toward the end of the last cascade. On average, the surfaces of a large scene hide about a
+    // fifth of the sky from each other
+    let span = max(abs(toSurface.x), max(abs(toSurface.y), abs(toSurface.z)));
+    let fade = select(0.0, saturate(span / max(uniform.scLit.z, 1e-4) * 4.0 - 3.0), uniform.scLit.z > 0.0);
+    let distant = ambient * mix(1.0, 0.8, fade);
+    if (dScTotal <= 0.0 || fade == 1.0) {
+        return distant;
+    }
+
+    let scale = uniform.scLit.x / dScTotal;
+    dScLight = array<vec4f, 3>(dScLight[0] * scale, dScLight[1] * scale, dScLight[2] * scale);
+    dScReflectionWeight = uniform.scLit.y * (1.0 - fade);
     let light = scEvaluate(dScLight, worldNormal);
 
     // the environment is not reflected where its light does not reach, whatever the intensity
-    let reach = saturate(scLuminance(light) / max(scLuminance(ambient) * uniform.scLit.y, 1e-4));
-    dScReflectionOcclusion = mix(1.0, reach, uniform.scLit.z);
-    return light;
+    let reach = saturate(scLuminance(light) / max(scLuminance(ambient) * uniform.scLit.x, 1e-4));
+    dScReflectionOcclusion = mix(1.0, reach, dScReflectionWeight);
+    return mix(light, distant, fade);
 }
 
 fn getReflectionOcclusion() -> f32 {
@@ -1194,10 +1712,9 @@ ${patchesWGSL(false)}
 ${lookupWGSL(false)}
 ${traceWGSL(false)}
 ${viewWGSL}
-${depthWGSL}
 var<storage, read> scRing: array<u32>;
 var scScreen: texture_2d_array<f32>;
-// x = the view, y = the size of a block of pixels
+// x = the view, yz = the size of the image
 uniform scDebug: vec4f;
 varying uv0: vec2f;
 
@@ -1212,8 +1729,7 @@ fn fragmentMain(input: FragmentInput) -> FragmentOutput {
     let pixel = vec2i(input.position.xy);
     let view = i32(uniform.scDebug.x);
     var color = vec3f(0.0);
-    let dimensions = vec2f(textureDimensions(scDepth));
-    let uv = (vec2f(pixel) + 0.5) / dimensions;
+    let uv = (vec2f(pixel) + 0.5) / uniform.scDebug.yz;
 
     if (view == 4) {
         // the scene as the rays see it
@@ -1225,13 +1741,14 @@ fn fragmentMain(input: FragmentInput) -> FragmentOutput {
             color = select(surface.albedo + surface.emissive, vec3f(1.0, 0.0, 1.0), surface.black);
         }
     } else {
-        let z = scDepthAt(pixel);
-        if (scDepthIsSurface(z)) {
-            let position = scPixelPosition(pixel, z);
-            let normal = scPixelNormal(pixel, z, position);
+        // the surfaces as the screen pass found them
+        let q = vec2i(uv * vec2f(textureDimensions(scScreen)));
+        let guide = textureLoad(scScreen, q, 3, 0);
+        if (guide.z > 0.0) {
+            let position = scViewPosition(uv, guide.z);
+            let normal = scOctDecode(guide.xy);
             let cascade = scCascade(position, 0.0);
             if (view == 3) {
-                let q = pixel / i32(uniform.scDebug.y);
                 color = scEvaluate(array<vec4f, 3>(textureLoad(scScreen, q, 0, 0), textureLoad(scScreen, q, 1, 0), textureLoad(scScreen, q, 2, 0)), normal);
             } else if (cascade >= 0) {
                 let cell = scVirtual(position, normal, cascade);

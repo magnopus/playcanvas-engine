@@ -35,6 +35,16 @@ dev server answers Range requests (`examples/utils/vite-dev-server.mjs`); a stat
 Range support still works, at the cost of downloading whole shards. Textured bakes are
 KTX2 / Basis, so the examples call `basisInitialize()` before loading.
 
+An asset can also have lighting proxies, which `camera-frame/surface-cache-gi` needs for the meshlets to block
+and bounce light: coarse triangles with the colours of the materials (`MAG_meshlets_lighting`, specified in
+gltf-tools `docs/MAG_meshlets_lighting.md`). They are baked from a finished bake, which stays as it is, into a
+second GLB sharing its pages and textures:
+
+```sh
+# next to the bake, needs the `ktx` CLI. Writes <name>-gi.glb and <name>-gi_lighting.bin
+node ../gltf-tools/tools/bake-lighting.mjs <name>.glb <name>-gi.glb
+```
+
 Primitives with `BLEND` materials stay inline in the GLB for the sorted transparent renderer:
 `--strip-source-geometry` does not strip them. An example that creates only a meshlet component
 omits those surfaces; `meshlet-basic` and `meshlet-zorah` also instantiate the container's
@@ -54,6 +64,10 @@ bakes, ignored by git (see the root `.gitignore`).
 | `meshlet-caldera` | `caldera/`, see [Caldera](#caldera) |
 | `meshlet-jungle` | `jungle/`, see [JungleRuins](#jungleruins) |
 | `meshlet-zorah` | `zorah/`, see [Zorah](#zorah) |
+
+The `Bistro, meshlets` and `Sponza, meshlets` scenes of `camera-frame/surface-cache-gi` load
+`bistro-v2-gi.glb`, and `sponza_meshlets-gi.glb` with `sponza_curtains-gi.glb`, which are the bakes of the same
+names with lighting proxies.
 
 All but `meshlet-basic`, `meshlet-inspect` and `meshlet-waterpark` are hidden from the production sidebar, and
 `meshlet-streaming` from the development one too; they remain available at their direct URLs,
@@ -152,6 +166,20 @@ Raw files go to `$CALDERA_RAW` (default `./caldera-raw`). Set `KEEPRAW=1` to kee
 `RECONVERT=1 NOBAKE=1` only regenerates the collision GLBs. `CLUTTER=trees|all` also bakes the
 terrain clutter, loaded with `?clutter=1` / `?clutter=all`. `linearize_palette.py` patches bakes
 made before the palette colours were written as linear values.
+
+`?gi=1` lights the map with `SurfaceCacheGiEffect`, for which each region needs lighting proxies too. That
+takes about 20 minutes and 1.2 GB for all of them, six at a time. `?clutter=` needs them for the clutter as well:
+
+```sh
+cd examples/assets/meshlets/caldera
+ls caldera_*.glb | grep -v -e '-gi' -e collision -e clutter | sed 's/.glb$//' |
+    xargs -P 6 -I {} node ~/gltf-tools/tools/bake-lighting.mjs {}.glb {}-gi.glb
+```
+
+The rays only see the instances which matter from where the camera is, each as coarse as its distance allows, see
+`surface-cache-meshlets.js`. `?giCascades=` sets how far that reaches: 1 km with the default of 8, and half as far
+with each less. The exposure adapts to the inside of buildings, which get about 1% of the light outside;
+`?autoExposure=0` keeps that of daylight.
 
 Conversion notes:
 

@@ -246,6 +246,23 @@ describe('MAG_meshlets extensions', function () {
             expect(messages.join('\n')).to.match(/mis-sized/);
         });
 
+        it('reads where the lighting proxies are', function () {
+            const { gltf, bufferViews } = buildAsset();
+            expect(createMeshlets(null, gltf, bufferViews).lighting).to.equal(null);
+
+            const lighting = { uri: 'asset_lighting.bin', byteLength: 1234, tableByteLength: 80, hash: 'abc' };
+            gltf.extensions.MAG_meshlets_lighting = { version: 2, ...lighting };
+            expect(createMeshlets(null, gltf, bufferViews).lighting).to.deep.equal(lighting);
+        });
+
+        it('ignores lighting proxies of an unknown version, and renders the meshlets', function () {
+            const { gltf, bufferViews } = buildAsset();
+            gltf.extensions.MAG_meshlets_lighting = { version: 99, uri: 'asset_lighting.bin', byteLength: 1234, tableByteLength: 80 };
+            const resource = createMeshlets(null, gltf, bufferViews);
+            expect(resource).to.be.an.instanceof(MeshletResource);
+            expect(resource.lighting).to.equal(null);
+        });
+
         it('leaves textureManifest null on texture-less bakes', function () {
             const { gltf, bufferViews } = buildAsset({ textures: false });
             expect(createMeshlets(null, gltf, bufferViews).textureManifest).to.equal(null);

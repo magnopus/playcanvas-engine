@@ -1,6 +1,8 @@
 import { expect } from 'chai';
 
-import { MeshletFetchScheduler } from '../../../src/scene/meshlet/streaming/meshlet-fetch-scheduler.js';
+import {
+    FETCH_PRIORITY_FINE, FETCH_PRIORITY_IDLE, FETCH_PRIORITY_PAGES, MeshletFetchScheduler
+} from '../../../src/scene/meshlet/streaming/meshlet-fetch-scheduler.js';
 
 const URL = 'https://example.com/pages_0.dat';
 const FILE = Uint8Array.from({ length: 1000 }, (_, i) => i & 0xff);
@@ -108,5 +110,70 @@ describe('MeshletFetchScheduler', function () {
         const [, bytes] = await Promise.all([first, queued]);
         expect(calls.length).to.equal(1);
         expect(bytes).to.deep.equal(FILE.slice(900, 910));
+    });
+
+    describe('idle requests', function () {
+
+        let answers;
+        let now;
+        let savedNow;
+        let scheduler;
+
+        beforeEach(function () {
+            answers = [];
+            now = 100000;
+            savedNow = performance.now;
+            performance.now = () => now;
+            globalThis.fetch = (url, init) => new Promise((resolve) => {
+                const answer = host();
+                answers.push(() => answer(url, init).then(resolve));
+            });
+            scheduler = new MeshletFetchScheduler(2);
+        });
+
+        afterEach(function () {
+            performance.now = savedNow;
+        });
+
+        // far enough from each other not to be merged
+        const request = (file, priority) => scheduler.fetchRange(`${URL}?${file}`, 0, 8, { priority });
+
+        const answer = async () => {
+            answers.shift()();
+            await new Promise((resolve) => {
+                setTimeout(resolve, 0);
+            });
+        };
+
+        it('go last, whatever share the others have used', async function () {
+            const sent = scheduler.sentByPriority;
+            request(0, FETCH_PRIORITY_PAGES);
+            request(1, FETCH_PRIORITY_PAGES);
+            request(2, FETCH_PRIORITY_IDLE);
+            for (let i = 3; i < 6; i++) request(i, FETCH_PRIORITY_PAGES);
+            request(6, FETCH_PRIORITY_FINE);
+            for (let i = 0; i < 4; i++) {
+                await answer(); // eslint-disable-line no-await-in-loop
+                expect(sent[FETCH_PRIORITY_IDLE]).to.equal(0);
+            }
+            await answer();
+            expect(sent[FETCH_PRIORITY_IDLE]).to.equal(1);
+            expect(sent[FETCH_PRIORITY_PAGES]).to.equal(5);
+        });
+
+        it('do not wait forever, but go one at a time', async function () {
+            const sent = scheduler.sentByPriority;
+            for (let i = 0; i < 20; i++) request(i, FETCH_PRIORITY_PAGES);
+            for (let i = 20; i < 24; i++) request(i, FETCH_PRIORITY_IDLE);
+            now += 2900;
+            await answer();
+            expect(sent[FETCH_PRIORITY_IDLE]).to.equal(0);
+            now += 200;
+            for (let i = 0; i < 4; i++) await answer(); // eslint-disable-line no-await-in-loop
+            expect(sent[FETCH_PRIORITY_IDLE]).to.equal(1);
+            now += 3100;
+            for (let i = 0; i < 4; i++) await answer(); // eslint-disable-line no-await-in-loop
+            expect(sent[FETCH_PRIORITY_IDLE]).to.equal(2);
+        });
     });
 });

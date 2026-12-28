@@ -9,8 +9,13 @@ const MAX_DEPTH = 31;
 // the least extent of an axis worth to split along, relative to the longest
 const MIN_AXIS = 0.1;
 
-const binCount = new Uint32Array(BINS);
-const binBounds = new Float32Array(BINS * 6);
+// The primitives of a node to look at in one go. What goes over more of them yields in between, for other work to
+// be done.
+const PIECE = 16384;
+
+// the same where each takes longer: the triangles to split, and the nodes to widen
+const SMALL_PIECE = 1024;
+
 const rightArea = new Float32Array(BINS);
 const rightCount = new Uint32Array(BINS);
 const _bounds = new Float32Array(6);
@@ -87,6 +92,30 @@ class BvhBuilder {
      */
     _stack = [];
 
+    /** The primitives in each bin. @type {Uint32Array} @private */
+    _binCount = new Uint32Array(BINS);
+
+    /** The boxes of those. @type {Float32Array} @private */
+    _binBounds = new Float32Array(BINS * 6);
+
+    /** The best split of a node so far: its cost, the first bin of the second part, and the axis. @private */
+    _best = Infinity;
+
+    /** @private */
+    _bestBin = -1;
+
+    /** @private */
+    _bestAxis = 0;
+
+    /** The box of the centers of the primitives of a node. @type {Float32Array} @private */
+    _centerBounds = new Float32Array(6);
+
+    /** The box of the primitives of a child. @type {Float32Array} @private */
+    _childBounds = new Float32Array(6);
+
+    /** What is left to do. @type {Generator<void>} @private */
+    _work;
+
     /**
      * @param {Float32Array} bounds - The boxes of the primitives, the minimum and the maximum of
      * each.
@@ -102,23 +131,8 @@ class BvhBuilder {
         this.nodesU32 = new Uint32Array(buffer);
 
         this.order = new Uint32Array(count);
-        const centers = new Float32Array(count * 3);
-        for (let i = 0; i < count; i++) {
-            this.order[i] = i;
-            centers[i * 3] = (bounds[i * 6] + bounds[i * 6 + 3]) * 0.5;
-            centers[i * 3 + 1] = (bounds[i * 6 + 1] + bounds[i * 6 + 4]) * 0.5;
-            centers[i * 3 + 2] = (bounds[i * 6 + 2] + bounds[i * 6 + 5]) * 0.5;
-        }
-        this._centers = centers;
-
-        this._emptyChild(0, 0);
-        this._emptyChild(0, 1);
-        if (count > maxLeaf) {
-            const mid = this._split(0, count, 0);
-            this._stack.push(0, 1, mid, count, 1, 0, 0, 0, mid, 1);
-        } else if (count > 0) {
-            this._stack.push(0, 0, 0, count, 1);
-        }
+        this._centers = new Float32Array(count * 3);
+        this._work = this._build(count);
     }
 
     /**
@@ -128,8 +142,41 @@ class BvhBuilder {
      * @returns {boolean} True when the hierarchy is complete.
      */
     step(deadline = Infinity) {
-        const stack = this._stack;
-        const { nodesU32, _maxLeaf: maxLeaf } = this;
+        while (!this._work.next().done) {
+            if (deadline !== Infinity && performance.now() >= deadline) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Does all of the work, in pieces of a fraction of a millisecond.
+     *
+     * @param {number} total - The number of primitives.
+     * @yields {void}
+     * @private
+     */
+    *_build(total) {
+        const { nodesU32, order, _bounds: bounds, _centers: centers, _maxLeaf: maxLeaf, _stack: stack } = this;
+        const { _childBounds: box, _centerBounds: centerBox, _binCount: binCount, _binBounds: binBounds } = this;
+        for (let from = 0; from < total; from += PIECE) {
+            for (let i = from, end = Math.min(from + PIECE, total); i < end; i++) {
+                order[i] = i;
+                centers[i * 3] = (bounds[i * 6] + bounds[i * 6 + 3]) * 0.5;
+                centers[i * 3 + 1] = (bounds[i * 6 + 1] + bounds[i * 6 + 4]) * 0.5;
+                centers[i * 3 + 2] = (bounds[i * 6 + 2] + bounds[i * 6 + 5]) * 0.5;
+            }
+            if (total - from > PIECE) yield;
+        }
+
+        this._emptyChild(0, 0);
+        this._emptyChild(0, 1);
+        // the root is split like all others, without being the child of another node
+        if (total > maxLeaf) {
+            stack.push(-1, 0, 0, total, 0);
+        } else if (total > 0) {
+            stack.push(0, 0, 0, total, 1);
+        }
+
         let work = 0;
         while (stack.length) {
             const depth = stack.pop();
@@ -139,26 +186,72 @@ class BvhBuilder {
             const node = stack.pop();
             const count = end - start;
 
-            this._writeBounds(node, slot, start, end);
-            const refWord = node * SC_NODE_WORDS + (slot ? 7 : 3);
-            if (count <= maxLeaf) {
-                nodesU32[refWord] = (SC_LEAF | ((count - 1) << 28) | start) >>> 0;
-            } else {
-                const child = this.nodeCount++;
-                nodesU32[refWord] = child;
-                const mid = this._split(start, end, depth);
+            let child = 0;
+            if (node >= 0) {
+                resetBounds(box, 0);
+                for (let from = start; from < end; from += PIECE) {
+                    this._growChild(from, Math.min(from + PIECE, end));
+                    if (end - from > PIECE) yield;
+                }
+                this._writeBounds(node, slot, box);
+                const refWord = node * SC_NODE_WORDS + (slot ? 7 : 3);
+                if (count <= maxLeaf) {
+                    nodesU32[refWord] = (SC_LEAF | ((count - 1) << 28) | start) >>> 0;
+                } else {
+                    child = this.nodeCount++;
+                    nodesU32[refWord] = child;
+                }
+            }
+
+            if (count > maxLeaf) {
+                let mid = (start + end) >> 1;
+                let extent = 0;
+                if (depth + 32 - Math.clz32(count - 1) < MAX_DEPTH) {
+                    resetBounds(centerBox, 0);
+                    for (let from = start; from < end; from += PIECE) {
+                        this._growCenters(from, Math.min(from + PIECE, end));
+                        if (end - from > PIECE) yield;
+                    }
+                    extent = Math.max(centerBox[3] - centerBox[0], centerBox[4] - centerBox[1], centerBox[5] - centerBox[2]);
+                }
+                if (extent > 0 && Number.isFinite(BINS / extent)) {
+                    this._best = Infinity;
+                    this._bestBin = -1;
+                    for (let axis = 0; axis < 3; axis++) {
+                        const origin = centerBox[axis];
+                        const size = centerBox[3 + axis] - origin;
+
+                        // splits along a much shorter axis are rarely better
+                        if (size < extent * MIN_AXIS) continue;
+                        for (let b = 0; b < BINS; b++) {
+                            binCount[b] = 0;
+                            resetBounds(binBounds, b * 6);
+                        }
+                        for (let from = start; from < end; from += PIECE) {
+                            this._fillBins(from, Math.min(from + PIECE, end), axis, origin, BINS / size);
+                            if (end - from > PIECE) yield;
+                        }
+                        this._sweepBins(axis);
+                    }
+                    if (this._bestBin >= 0) {
+                        const origin = centerBox[this._bestAxis];
+                        const scale = BINS / (centerBox[3 + this._bestAxis] - origin);
+                        mid = start;
+                        for (let left = count; left > 0; left -= PIECE) {
+                            mid = this._partition(mid, mid + left - 1, origin, scale);
+                            if (left > PIECE) yield;
+                        }
+                    }
+                }
                 stack.push(child, 1, mid, end, depth + 1, child, 0, start, mid, depth + 1);
             }
 
             work += count;
             if (work > 4096) {
                 work = 0;
-                if (deadline !== Infinity && performance.now() >= deadline) {
-                    return stack.length === 0;
-                }
+                yield;
             }
         }
-        return true;
     }
 
     /**
@@ -176,17 +269,10 @@ class BvhBuilder {
     /**
      * @param {number} node - The node.
      * @param {number} slot - The child, 0 or 1.
-     * @param {number} start - The first primitive of the child.
-     * @param {number} end - The end of the primitives of the child.
+     * @param {Float32Array} b - The box of the child.
      * @private
      */
-    _writeBounds(node, slot, start, end) {
-        const { order, _bounds: bounds } = this;
-        const b = _bounds;
-        resetBounds(b, 0);
-        for (let i = start; i < end; i++) {
-            growBounds(b, 0, bounds, order[i] * 6);
-        }
+    _writeBounds(node, slot, b) {
         const o = node * SC_NODE_WORDS + slot * 8;
         const out = this.nodesF32;
         out[o] = b[0];
@@ -198,24 +284,29 @@ class BvhBuilder {
     }
 
     /**
-     * Partitions a range of primitives in two.
+     * Grows the box of a child by those of a range of primitives.
      *
      * @param {number} start - The first primitive.
      * @param {number} end - The end of the primitives.
-     * @param {number} depth - The depth of the node.
-     * @returns {number} The first primitive of the second part.
      * @private
      */
-    _split(start, end, depth) {
-        const middle = (start + end) >> 1;
-        if (depth + 32 - Math.clz32(end - start - 1) >= MAX_DEPTH) {
-            return middle;
+    _growChild(start, end) {
+        const { order, _bounds: bounds, _childBounds: box } = this;
+        for (let i = start; i < end; i++) {
+            growBounds(box, 0, bounds, order[i] * 6);
         }
+    }
 
-        const { order, _centers: centers, _bounds: bounds } = this;
-
-        // the box of the centers
-        let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+    /**
+     * Grows the box of the centers by those of a range of primitives.
+     *
+     * @param {number} start - The first primitive.
+     * @param {number} end - The end of the primitives.
+     * @private
+     */
+    _growCenters(start, end) {
+        const { order, _centers: centers, _centerBounds: box } = this;
+        let x0 = box[0], y0 = box[1], z0 = box[2], x1 = box[3], y1 = box[4], z1 = box[5];
         for (let i = start; i < end; i++) {
             const c = order[i] * 3;
             const x = centers[c], y = centers[c + 1], z = centers[c + 2];
@@ -226,67 +317,84 @@ class BvhBuilder {
             if (z < z0) z0 = z;
             if (z > z1) z1 = z;
         }
-        const extent = Math.max(x1 - x0, y1 - y0, z1 - z0);
-        if (!(extent > 0) || !Number.isFinite(BINS / extent)) {
-            return middle;
+        box[0] = x0;
+        box[1] = y0;
+        box[2] = z0;
+        box[3] = x1;
+        box[4] = y1;
+        box[5] = z1;
+    }
+
+    /**
+     * Counts a range of primitives in the bins along an axis their centers are in, and grows the boxes of those.
+     *
+     * @param {number} start - The first primitive.
+     * @param {number} end - The end of the primitives.
+     * @param {number} axis - The axis.
+     * @param {number} origin - The start of the first bin.
+     * @param {number} scale - The number of bins for each unit of length.
+     * @private
+     */
+    _fillBins(start, end, axis, origin, scale) {
+        const { order, _centers: centers, _bounds: bounds, _binCount: binCount, _binBounds: binBounds } = this;
+        for (let i = start; i < end; i++) {
+            const p = order[i];
+            const b = Math.min(((centers[p * 3 + axis] - origin) * scale) | 0, BINS - 1);
+            binCount[b]++;
+            growBounds(binBounds, b * 6, bounds, p * 6);
         }
+    }
 
-        let best = Infinity;
-        let bestBin = -1;
-        let bestAxis = 0;
-        for (let axis = 0; axis < 3; axis++) {
-            const origin = axis === 0 ? x0 : (axis === 1 ? y0 : z0);
-            const size = (axis === 0 ? x1 : (axis === 1 ? y1 : z1)) - origin;
+    /**
+     * Finds the cheapest split between the bins along an axis, if there is one better than the best so far.
+     *
+     * @param {number} axis - The axis.
+     * @private
+     */
+    _sweepBins(axis) {
+        const { _binCount: binCount, _binBounds: binBounds } = this;
 
-            // splits along a much shorter axis are rarely better
-            if (size < extent * MIN_AXIS) continue;
-            const scale = BINS / size;
-            for (let b = 0; b < BINS; b++) {
-                binCount[b] = 0;
-                resetBounds(binBounds, b * 6);
-            }
-            for (let i = start; i < end; i++) {
-                const p = order[i];
-                const b = Math.min(((centers[p * 3 + axis] - origin) * scale) | 0, BINS - 1);
-                binCount[b]++;
-                growBounds(binBounds, b * 6, bounds, p * 6);
-            }
-
-            // sweep from the right, then from the left, evaluating the cost of each split
-            const box = _bounds;
-            resetBounds(box, 0);
-            let count = 0;
-            for (let b = BINS - 1; b > 0; b--) {
-                count += binCount[b];
-                growBounds(box, 0, binBounds, b * 6);
-                rightCount[b] = count;
-                rightArea[b] = halfArea(box, 0);
-            }
-            resetBounds(box, 0);
-            count = 0;
-            for (let b = 1; b < BINS; b++) {
-                count += binCount[b - 1];
-                growBounds(box, 0, binBounds, (b - 1) * 6);
-                if (count === 0 || rightCount[b] === 0) continue;
-                const cost = count * halfArea(box, 0) + rightCount[b] * rightArea[b];
-                if (cost < best) {
-                    best = cost;
-                    bestBin = b;
-                    bestAxis = axis;
-                }
+        // from the right, then from the left, evaluating the cost of each split
+        const box = _bounds;
+        resetBounds(box, 0);
+        let count = 0;
+        for (let b = BINS - 1; b > 0; b--) {
+            count += binCount[b];
+            growBounds(box, 0, binBounds, b * 6);
+            rightCount[b] = count;
+            rightArea[b] = halfArea(box, 0);
+        }
+        resetBounds(box, 0);
+        count = 0;
+        for (let b = 1; b < BINS; b++) {
+            count += binCount[b - 1];
+            growBounds(box, 0, binBounds, (b - 1) * 6);
+            if (count === 0 || rightCount[b] === 0) continue;
+            const cost = count * halfArea(box, 0) + rightCount[b] * rightArea[b];
+            if (cost < this._best) {
+                this._best = cost;
+                this._bestBin = b;
+                this._bestAxis = axis;
             }
         }
-        if (bestBin < 0) {
-            return middle;
-        }
+    }
 
-        const origin = bestAxis === 0 ? x0 : (bestAxis === 1 ? y0 : z0);
-        const scale = BINS / ((bestAxis === 0 ? x1 : (bestAxis === 1 ? y1 : z1)) - origin);
-        let lo = start;
-        let hi = end - 1;
-        while (lo <= hi) {
+    /**
+     * Moves the primitives in the bins from the best one on behind the others, for a number of them.
+     *
+     * @param {number} lo - The first primitive which was not looked at yet.
+     * @param {number} hi - The last one.
+     * @param {number} origin - The start of the first bin.
+     * @param {number} scale - The number of bins for each unit of length.
+     * @returns {number} The first primitive which was not looked at yet, of which there are PIECE less now.
+     * @private
+     */
+    _partition(lo, hi, origin, scale) {
+        const { order, _centers: centers, _bestAxis: axis, _bestBin: bestBin } = this;
+        const stop = hi - lo - PIECE;
+        while (lo <= hi && hi - lo > stop) {
             const p = order[lo];
-            const b = Math.min(((centers[p * 3 + bestAxis] - origin) * scale) | 0, BINS - 1);
+            const b = Math.min(((centers[p * 3 + axis] - origin) * scale) | 0, BINS - 1);
             if (b < bestBin) {
                 lo++;
             } else {
@@ -308,11 +416,12 @@ class BvhBuilder {
  * @param {(i: number) => number} index - Gives the vertex of each corner.
  * @param {number} count - The number of triangles.
  * @param {number} extra - The most boxes to add, relative to the number of triangles.
- * @returns {{ bounds: Float32Array, sources: Uint32Array, count: number }} The boxes, the triangle each
- * belongs to, and their number.
+ * @yields {void} After each part of the work, which takes a fraction of a millisecond.
+ * @returns {Generator<void, { bounds: Float32Array, sources: Uint32Array, count: number }>} The boxes, the
+ * triangle each belongs to, and their number.
  * @ignore
  */
-const splitTriangles = (positions, index, count, extra) => {
+const splitTriangles = function *(positions, index, count, extra) {
     const boxes = new Float32Array(count * 6);
     const total = new Float32Array(6);
     resetBounds(total, 0);
@@ -325,6 +434,7 @@ const splitTriangles = (positions, index, count, extra) => {
             boxes[t * 6 + 3 + i] = Math.max(positions[a + i], positions[b + i], positions[c + i]);
         }
         growBounds(total, 0, boxes, t * 6);
+        if (t % SMALL_PIECE === SMALL_PIECE - 1) yield;
     }
     const size = Math.max(total[3] - total[0], total[4] - total[1], total[5] - total[2]);
 
@@ -367,6 +477,7 @@ const splitTriangles = (positions, index, count, extra) => {
             most = Math.max(most, priorities[t]);
             sum += priorities[t];
         }
+        if (t % SMALL_PIECE === SMALL_PIECE - 1) yield;
     }
 
     // the scale which turns the priorities to as many splits as allowed
@@ -381,6 +492,7 @@ const splitTriangles = (positions, index, count, extra) => {
             for (let t = 0; t < count; t++) splits += Math.floor(priorities[t] * mid);
             if (splits > limit) hi = mid;
             else lo = mid;
+            if (count > PIECE) yield;
         }
         scale = lo;
     }
@@ -445,6 +557,7 @@ const splitTriangles = (positions, index, count, extra) => {
             budgets[top + 1] = budget - 1 - share;
             top += 2;
         }
+        if (t % SMALL_PIECE === SMALL_PIECE - 1) yield;
     }
     return { bounds, sources, count: used };
 };
@@ -457,13 +570,15 @@ const splitTriangles = (positions, index, count, extra) => {
  * @param {Uint32Array} nodesU32 - The same nodes, as integers.
  * @param {number} nodeCount - The number of nodes.
  * @param {Float32Array} bounds - The boxes of the primitives.
+ * @param {Uint8Array} dirty - Whether each node is to be updated, as is each whose children are.
  * @ignore
  */
-const refitBvh = (nodesF32, nodesU32, nodeCount, bounds) => {
+const refitBvh = (nodesF32, nodesU32, nodeCount, bounds, dirty) => {
     const b = _bounds;
 
     // the children follow their parent, so are updated before it
     for (let node = nodeCount - 1; node >= 0; node--) {
+        if (dirty[node] === 0) continue;
         const base = node * SC_NODE_WORDS;
         for (let slot = 0; slot < 2; slot++) {
             const o = base + slot * 8;
@@ -562,10 +677,11 @@ const quantizeNode = ({ nodesU32, nodesF32, sources }, node, boxes) => {
  * @param {number} nodeCount - The number of nodes.
  * @param {number} breadth - The number of nodes to order by their distance from the root. The others are
  * in depth first order, which keeps the ones a ray visits closer together.
- * @returns {WideBvh} The wide hierarchy.
+ * @yields {void} After each part of the work, which takes a fraction of a millisecond.
+ * @returns {Generator<void, WideBvh>} The wide hierarchy.
  * @ignore
  */
-const widenBvh = (nodesF32, nodesU32, nodeCount, breadth) => {
+const widenBvh = function *(nodesF32, nodesU32, nodeCount, breadth) {
     const words = new Uint32Array(nodeCount * SC_NODE_WORDS);
     const bvh = {
         nodesU32: words,
@@ -580,6 +696,7 @@ const widenBvh = (nodesF32, nodesU32, nodeCount, breadth) => {
     const roots = new Uint32Array(nodeCount);
     const stack = [];
     let next = 0;
+    let done = 0;
     const children = [0, 0, 0, 0];
     while (true) {
         let node;
@@ -635,6 +752,7 @@ const widenBvh = (nodesF32, nodesU32, nodeCount, breadth) => {
             words[node * SC_NODE_WORDS + 12 + k] = ref;
         }
         quantizeNode(bvh, node, nodesF32);
+        if (++done % SMALL_PIECE === 0) yield;
     }
     return bvh;
 };
@@ -644,12 +762,19 @@ const widenBvh = (nodesF32, nodesU32, nodeCount, breadth) => {
  *
  * @param {WideBvh} bvh - The wide hierarchy.
  * @param {Float32Array} nodesF32 - The binary nodes.
+ * @param {Uint8Array} dirty - Whether each wide node is to be updated.
+ * @param {Uint32Array} updated - Receives those which were, in order.
+ * @returns {number} The number of those.
  * @ignore
  */
-const refitWideBvh = (bvh, nodesF32) => {
+const refitWideBvh = (bvh, nodesF32, dirty, updated) => {
+    let count = 0;
     for (let node = 0; node < bvh.nodeCount; node++) {
+        if (dirty[node] === 0) continue;
         quantizeNode(bvh, node, nodesF32);
+        updated[count++] = node;
     }
+    return count;
 };
 
 /**

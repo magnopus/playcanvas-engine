@@ -212,6 +212,15 @@ class MeshletResource {
      */
     textureManifest = null;
 
+    /**
+     * Where the lighting proxies of the primitives are (MAG_meshlets_lighting root extension), see
+     * MeshletLightingTable. The table is at the start of the file, and the hash is that of its content.
+     * Null on bakes without.
+     *
+     * @type {{ uri: string, byteLength: number, tableByteLength: number, hash: string|null }|null}
+     */
+    lighting = null;
+
     /** @type {MeshletInstanceList} */
     _instances;
 

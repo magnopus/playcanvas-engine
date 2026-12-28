@@ -1030,7 +1030,7 @@ class MeshletComponentSystem extends ComponentSystem {
             if (plan.keep) continue;
             for (const group of plan.groups) {
                 if (!group.resource.recordsResident) {
-                    this._records.restore(group.resource);
+                    this._records.restore(group);
                     restoring = true;
                 }
             }
@@ -1067,6 +1067,7 @@ class MeshletComponentSystem extends ComponentSystem {
                 // unchanged content and budget: the world, its streaming and its placements stay
                 states.push(previous[pi]);
                 for (const g of groups) {
+                    placedResources.add(g.resource);
                     for (const component of g.components) {
                         placed.add(component);
                         components.push(component);

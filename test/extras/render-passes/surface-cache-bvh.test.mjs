@@ -21,6 +21,14 @@ describe('BvhBuilder', function () {
         seed = 1;
     });
 
+    // does all of the work of a generator
+    const finish = (work) => {
+        while (true) {
+            const { done, value } = work.next();
+            if (done) return value;
+        }
+    };
+
     const createBoxes = (count, spread = 10) => {
         const bounds = new Float32Array(count * 6);
         for (let i = 0; i < count; i++) {
@@ -116,7 +124,7 @@ describe('BvhBuilder', function () {
 
         // the leaves refer to the slots of the order, so the boxes are given in that order
         const moved = createBoxes(count, 30);
-        refitBvh(nodesF32, nodesU32, nodeCount, moved);
+        refitBvh(nodesF32, nodesU32, nodeCount, moved, new Uint8Array(nodeCount).fill(1));
         expect(order.length).to.equal(count);
         for (let i = 0; i < 50; i++) {
             const box = Array.from(createBoxes(1, 30));
@@ -161,7 +169,7 @@ describe('BvhBuilder', function () {
             const bounds = createBoxes(count);
             const builder = new BvhBuilder(bounds, count, 4);
             builder.step();
-            const wide = widenBvh(builder.nodesF32, builder.nodesU32, builder.nodeCount, breadth);
+            const wide = finish(widenBvh(builder.nodesF32, builder.nodesU32, builder.nodeCount, breadth));
             expect(wide.nodeCount).to.be.at.most(builder.nodeCount);
 
             const all = queryWide(wide, everything);
@@ -188,10 +196,11 @@ describe('BvhBuilder', function () {
         const builder = new BvhBuilder(createBoxes(count), count, 1);
         builder.step();
         const { nodesF32, nodesU32, nodeCount } = builder;
-        const wide = widenBvh(nodesF32, nodesU32, nodeCount, nodeCount);
+        const wide = finish(widenBvh(nodesF32, nodesU32, nodeCount, nodeCount));
         const moved = createBoxes(count, 30);
-        refitBvh(nodesF32, nodesU32, nodeCount, moved);
-        refitWideBvh(wide, nodesF32);
+        refitBvh(nodesF32, nodesU32, nodeCount, moved, new Uint8Array(nodeCount).fill(1));
+        const updated = new Uint32Array(wide.nodeCount);
+        expect(refitWideBvh(wide, nodesF32, new Uint8Array(wide.nodeCount).fill(1), updated)).to.equal(wide.nodeCount);
         for (let i = 0; i < 50; i++) {
             const box = Array.from(createBoxes(1, 30));
             expect(queryWide(wide, box).found).to.include.members(overlapping(moved, count, box));
@@ -215,7 +224,7 @@ describe('BvhBuilder', function () {
 
         it('covers each triangle with its boxes', function () {
             const positions = createTriangles(200, 50);
-            const { bounds, sources, count } = splitTriangles(positions, i => i, 200, 1);
+            const { bounds, sources, count } = finish(splitTriangles(positions, i => i, 200, 1));
             expect(count).to.be.within(300, 400);
             for (let t = 0; t < 200; t++) {
                 const parts = [];
@@ -238,8 +247,8 @@ describe('BvhBuilder', function () {
 
         it('spends the boxes on the triangles their box fits badly', function () {
             const positions = createTriangles(200, 20);
-            const whole = splitTriangles(positions, i => i, 200, 0);
-            const split = splitTriangles(positions, i => i, 200, 1);
+            const whole = finish(splitTriangles(positions, i => i, 200, 0));
+            const split = finish(splitTriangles(positions, i => i, 200, 1));
             expect(whole.count).to.equal(200);
             let before = 0;
             let after = 0;
@@ -253,9 +262,17 @@ describe('BvhBuilder', function () {
             expect(Math.min(...parts.slice(0, 20))).to.be.above(Math.max(...parts.slice(20)));
         });
 
+        it('is done in many pieces', function () {
+            const positions = createTriangles(10000, 100);
+            const work = splitTriangles(positions, i => i, 10000, 1);
+            let pieces = 1;
+            while (!work.next().done) pieces++;
+            expect(pieces).to.be.above(25);
+        });
+
         it('leaves flat triangles along the axes and degenerate ones alone', function () {
             const positions = [0, 0, 0, 5, 0, 0, 0, 0, 5, 1, 1, 1, 1, 1, 1, 1, 1, 1];
-            expect(splitTriangles(positions, i => i, 2, 4).count).to.equal(2);
+            expect(finish(splitTriangles(positions, i => i, 2, 4)).count).to.equal(2);
         });
     });
 
@@ -272,7 +289,7 @@ describe('BvhBuilder', function () {
             const bounds = createBoxes(primitives);
             const builder = new BvhBuilder(bounds, primitives, 4);
             builder.step();
-            const wide = widenBvh(builder.nodesF32, builder.nodesU32, builder.nodeCount, 512);
+            const wide = finish(widenBvh(builder.nodesF32, builder.nodesU32, builder.nodeCount, 512));
             const instances = [];
             for (let i = 0; i < count; i++) {
                 instances.push({
@@ -323,20 +340,63 @@ describe('BvhBuilder', function () {
             });
         }
 
-        it('follows instances moving during and after the build', function () {
+        it('is built the same in steps', function () {
+            const scene = createInstances(3000, 300);
+            const whole = new SurfaceCacheTopLevel(scene.instances, 6000);
+            whole.step();
+            const sliced = new SurfaceCacheTopLevel(scene.instances, 6000);
+            let steps = 1;
+            while (!sliced.step(0)) {
+                expect(sliced.bvh).to.equal(null);
+                steps++;
+            }
+            expect(steps).to.be.above(8);
+            expect(sliced.entries).to.deep.equal(whole.entries);
+            expect(sliced.bvh.nodesU32).to.deep.equal(whole.bvh.nodesU32);
+        });
+
+        it('follows instances which move, once it is complete', function () {
             const scene = createInstances(40, 300);
             const topLevel = new SurfaceCacheTopLevel(scene.instances, 320);
             const move = (i) => {
                 scene.instances[i].transform = createTransform();
                 topLevel.move(i, scene.instances[i].transform);
             };
-            for (let i = 0; i < 10; i++) move(i);
             topLevel.step();
             check(scene, topLevel);
 
             for (let i = 5; i < 20; i++) move(i);
             topLevel.refit();
             expect(topLevel.refits).to.equal(1);
+            check(scene, topLevel);
+        });
+
+        it('updates only what is above the instances which moved', function () {
+            const scene = createInstances(1000, 300);
+            const topLevel = new SurfaceCacheTopLevel(scene.instances, 2000);
+            topLevel.step();
+            for (const moved of [[3], [], [0, 500, 999], [3]]) {
+                const before = topLevel.bvh.nodesU32.slice();
+                for (const i of moved) {
+                    scene.instances[i].transform = createTransform();
+                    topLevel.move(i, scene.instances[i].transform);
+                }
+                topLevel.refit();
+
+                const updated = Array.from(topLevel.updated.subarray(0, topLevel.updatedCount));
+                expect(updated.length).to.be.at.most(moved.length * 60);
+                expect(updated).to.deep.equal(updated.slice().sort((a, b) => a - b));
+                const isUpdated = new Set(updated);
+                const after = topLevel.bvh.nodesU32.slice();
+                const missed = after.findIndex((word, i) => word !== before[i] && !isUpdated.has(Math.floor(i / SC_NODE_WORDS)));
+                expect(missed).to.equal(-1);
+
+                // the same as when all of them are updated
+                scene.instances.forEach(({ transform }, i) => topLevel.move(i, transform));
+                topLevel.refit();
+                expect(topLevel.updatedCount).to.equal(topLevel.bvh.nodeCount);
+                expect(topLevel.bvh.nodesU32).to.deep.equal(after);
+            }
             check(scene, topLevel);
         });
     });

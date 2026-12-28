@@ -2,7 +2,7 @@ import { Color } from '../../../core/math/color.js';
 import { math } from '../../../core/math/math.js';
 import { Vec3 } from '../../../core/math/vec3.js';
 import {
-    ADDRESS_CLAMP_TO_EDGE, BUFFERUSAGE_COPY_DST, BUFFERUSAGE_COPY_SRC, BUFFERUSAGE_INDIRECT, FILTER_NEAREST,
+    ADDRESS_CLAMP_TO_EDGE, BUFFERUSAGE_COPY_DST, BUFFERUSAGE_COPY_SRC, BUFFERUSAGE_INDIRECT, FILTER_LINEAR,
     PIXELFORMAT_RGBA16F, SHADERLANGUAGE_WGSL
 } from '../../../platform/graphics/constants.js';
 import { Compute } from '../../../platform/graphics/compute.js';
@@ -13,12 +13,13 @@ import {
     LAYERID_SKYBOX, LIGHTFALLOFF_INVERSESQUARED, LIGHTTYPE_DIRECTIONAL, LIGHTTYPE_SPOT, PROJECTION_ORTHOGRAPHIC
 } from '../../../scene/constants.js';
 import {
-    SC_ANGLES, SC_DEBUG_NONE, SC_LIGHT_RAYS, SC_MAX_DIRECTIONAL, SC_MAX_PUNCTUAL, SC_PATCH_WORDS
+    SC_ANGLES, SC_AROUND_RAYS, SC_CHANGED_FRAMES, SC_CHANGED_HISTORY, SC_CHANGED_PART, SC_DEBUG_NONE, SC_LIGHT_RAYS,
+    SC_MAX_DIRECTIONAL, SC_MAX_PUNCTUAL, SC_PATCH_WORDS, SC_STILL_AGE, SC_STILL_FRAMES, SC_STILL_HISTORY,
+    SC_SWITCH_FRAMES, SC_SWITCHED_PART, SC_UNSEEN_HISTORY
 } from './constants.js';
 import { SurfaceCacheLampProbe } from './surface-cache-lamp-probe.js';
-import { SurfaceCacheWorld } from './surface-cache-world.js';
 import {
-    allocatePassWGSL, defragmentWGSL, denoiseWGSL, denoiseWideWGSL, estimateWGSL, evictWGSL, filterWGSL, lightsWGSL,
+    allocatePassWGSL, aroundWGSL, defragmentWGSL, denoiseWGSL, denoiseWideWGSL, estimateWGSL, evictWGSL, filterWGSL, lightsWGSL,
     ringWGSL, screenWGSL, selectWGSL
 } from './wgsl/surface-cache-wgsl.js';
 
@@ -28,6 +29,8 @@ import {
  * @import { Light } from '../../../scene/light.js'
  * @import { MeshInstance } from '../../../scene/mesh-instance.js'
  * @import { Scene } from '../../../scene/scene.js'
+ * @import { SurfaceCacheMeshlets } from './surface-cache-meshlets.js'
+ * @import { SurfaceCacheWorld } from './surface-cache-world.js'
  */
 
 // the encodings of the environment atlas, as scDecodeSky knows them
@@ -36,8 +39,19 @@ const encodings = { linear: 0, srgb: 1, rgbm: 2, rgbp: 3, rgbe: 4 };
 const MAX_DENOISE_STEPS = 4;
 
 const _axis = new Vec3();
+const _position = new Vec3();
+
+/**
+ * What the surfaces around a light bounce of it, about.
+ *
+ * @typedef {object} KnownLight
+ * @property {Vec3} position - Where it is.
+ * @property {Vec3} direction - The direction it shines in.
+ * @property {number} spread - The distance up to which that light hardly falls off.
+ * @property {number} amount - How much of it a surface at a distance of 1 receives.
+ * @property {number} frame - The last frame it was in the scene.
+ */
 const _color = new Color();
-const _lamps = { change: 0, total: 0 };
 
 /**
  * The GPU state of the surface cache, and the compute passes updating it each frame. See
@@ -58,10 +72,15 @@ class SurfaceCacheRenderer {
     /** @type {SurfaceCacheWorld} */
     world;
 
+    /** @type {SurfaceCacheMeshlets} */
+    meshlets;
+
     // settings, see SurfaceCacheGiEffect
     patchSize = 0.25;
 
     rays = 2;
+
+    guiding = true;
 
     history = 128;
 
@@ -75,6 +94,14 @@ class SurfaceCacheRenderer {
 
     denoiseSteps = 1;
 
+    /**
+     * The light of the surfaces the camera sees, at a low resolution, as of the last update. See scScreen in the
+     * shaders.
+     *
+     * @type {Texture}
+     */
+    screenTexture;
+
     buildBudget = 4;
 
     debugMode = SC_DEBUG_NONE;
@@ -85,8 +112,11 @@ class SurfaceCacheRenderer {
     /** The number of cells and cascades, the number of patches less one, and the frame. */
     gridSize = new Float32Array(4);
 
-    /** The view of the camera, see scView in the shaders. */
+    /** The view the light was last gathered for, see scView in the shaders. */
     view = new Float32Array(16);
+
+    /** The size of the view in low resolution pixels, see scLitSize in the shaders. */
+    litSize = new Float32Array(4);
 
     /** @private */
     _frame = 0;
@@ -119,15 +149,27 @@ class SurfaceCacheRenderer {
     _skyColor = new Float32Array(4);
 
     /**
-     * How much the lights changed over the last frames, relative to their total. Movement counts for
-     * the directional lights only, as others change only a part of the scene.
+     * How much the sky and the directional lights changed over the last frames, relative to their total. The others
+     * change only a part of the scene, see SurfaceCacheChanges.
      *
      * @private
      */
     _lightChange = 0;
 
     /** @private */
-    _lightState = new Float32Array(SC_MAX_DIRECTIONAL * 3 + SC_MAX_PUNCTUAL * 3 + 3);
+    _lightState = new Float32Array(SC_MAX_DIRECTIONAL * 3 + 3);
+
+    /** The frames to go for which the patches start over, as those lights changed at once. @private */
+    _switchFrames = 0;
+
+    /** The part of their light which did. @private */
+    _switchedPart = 0;
+
+    /** What the patches bounce of the other lights. @type {Map<Light, KnownLight>} @private */
+    _knownLights = new Map();
+
+    /** @private */
+    _changedParams = new Float32Array(4);
 
     /** @type {Set<Light>} @private */
     _lights = new Set();
@@ -147,9 +189,26 @@ class SurfaceCacheRenderer {
     /** Whether the cache is to be emptied before the next frame. @private */
     _clear = true;
 
+    /** The frames to go for which the light follows the instances traced, see SC_CHANGED_FRAMES. @private */
+    _changedFrames = 0;
+
+    /** The frames since the lights or what the rays see last changed. @private */
+    _stillFrames = 0;
+
+    /** The lights of the last frame, to tell whether they are the same. @private */
+    _lastLights = new Float32Array(SC_MAX_DIRECTIONAL * 8 + 4 + 4 + 9);
+
+    /** @type {Texture|null} @private */
+    _lastAtlas = null;
+
+    /** @private */
+    _historyParams = new Float32Array(4);
+
     /**
      * @param {GraphicsDevice} device - The graphics device.
      * @param {Scene} scene - The scene.
+     * @param {SurfaceCacheWorld} world - What the rays see of it, which outlives the renderer.
+     * @param {SurfaceCacheMeshlets} meshlets - The meshlets of the scene.
      * @param {CameraComponent} cameraComponent - The camera.
      * @param {object} options - The sizes, which are fixed for the life of the renderer.
      * @param {number} options.resolution - The number of cells along each axis of a cascade, a power
@@ -158,12 +217,13 @@ class SurfaceCacheRenderer {
      * @param {number} options.maxPatches - The number of patches, a power of two.
      * @param {number} options.downsample - The size in pixels of the blocks lit by the cache.
      */
-    constructor(device, scene, cameraComponent, options) {
+    constructor(device, scene, world, meshlets, cameraComponent, options) {
         this.device = device;
         this.scene = scene;
+        this.world = world;
+        this.meshlets = meshlets;
         this.cameraComponent = cameraComponent;
         this.downsample = options.downsample;
-        this.world = new SurfaceCacheWorld(device);
         this.lampProbe = new SurfaceCacheLampProbe(device, this.world);
 
         const { resolution, cascades, maxPatches } = options;
@@ -177,7 +237,7 @@ class SurfaceCacheRenderer {
         this.ringBuffer = storage(6);
         this._argumentBuffer = storage(6, BUFFERUSAGE_INDIRECT);
         this._selectedArgumentBuffer = storage(3, BUFFERUSAGE_INDIRECT);
-        this._selectedBuffer = storage(maxPatches + 1);
+        this._selectedBuffer = storage(maxPatches + 2);
         this._lightSampleBuffer = storage(SC_LIGHT_RAYS * 8);
 
         const texture = (name, arrayLength) => new Texture(device, {
@@ -188,12 +248,13 @@ class SurfaceCacheRenderer {
             format: PIXELFORMAT_RGBA16F,
             mipmaps: false,
             storage: arrayLength > 0,
-            minFilter: FILTER_NEAREST,
-            magFilter: FILTER_NEAREST,
+            minFilter: FILTER_LINEAR,
+            magFilter: FILTER_LINEAR,
             addressU: ADDRESS_CLAMP_TO_EDGE,
             addressV: ADDRESS_CLAMP_TO_EDGE
         });
         this._screenTextures = [texture('SurfaceCacheScreen0', 4), texture('SurfaceCacheScreen1', 4)];
+        this.screenTexture = this._screenTextures[0];
 
         // stands in for the environment atlas when the scene has none
         this._blackTexture = texture('SurfaceCacheBlack', 0);
@@ -203,7 +264,6 @@ class SurfaceCacheRenderer {
 
     destroy() {
         this.lampProbe.destroy();
-        this.world.destroy();
         this._computes.forEach(compute => compute.destroy());
         this._shaders.forEach(shader => shader.destroy());
         this.lookupBuffer.destroy();
@@ -218,12 +278,12 @@ class SurfaceCacheRenderer {
     }
 
     /**
-     * The light of the surfaces the camera sees, at a low resolution, see scScreen in the shaders.
+     * The number of meshes the rays do not see yet, and of assets with meshlets.
      *
-     * @type {Texture}
+     * @type {number}
      */
-    get screenTexture() {
-        return this._screenTextures[this.denoiseSteps & 1];
+    get pending() {
+        return this.world.pending + this.meshlets.pending;
     }
 
     /** @private */
@@ -265,9 +325,13 @@ class SurfaceCacheRenderer {
 
         [this._evictPass] = create('SurfaceCacheEvict', evictWGSL);
         this._evictPass.setParameter('scEvict', this._evictParams);
+        this._evictPass.setParameter('scChanged', this._changedParams);
+        this._evictPass.setParameter('scChanges[0]', this.world.changes.data);
 
         [this._defragmentPass] = create('SurfaceCacheDefragment', defragmentWGSL);
         [this._allocatePass] = create('SurfaceCacheAllocate', allocatePassWGSL);
+
+        [this._aroundPass] = create('SurfaceCacheAround', aroundWGSL);
 
         [this._selectPass] = create('SurfaceCacheSelect', selectWGSL);
         this._selectPass.setParameter('scSelectedArguments', this._selectedArgumentBuffer);
@@ -279,11 +343,14 @@ class SurfaceCacheRenderer {
         [this._estimatePass] = create('SurfaceCacheEstimate', estimateWGSL);
         this._estimatePass.setParameter('scEstimate', this._estimateParams);
         this._estimatePass.setParameter('scEstimateLights', this._estimateLights);
+        this._estimatePass.setParameter('scHistory', this._historyParams);
+        this._selectPass.setParameter('scHistory', this._historyParams);
         this._estimatePass.setParameter('scDirectional[0]', this._directional);
         this._estimatePass.setParameter('scSky', this._sky);
         this._estimatePass.setParameter('scSkyColor', this._skyColor);
 
         [this._filterPass] = create('SurfaceCacheFilter', filterWGSL);
+        this._filterPass.setParameter('scEstimate', this._estimateParams);
         [this._screenPass] = create('SurfaceCacheScreen', screenWGSL);
 
         const wide = create('SurfaceCacheDenoiseWide', denoiseWideWGSL, MAX_DENOISE_STEPS - 1);
@@ -296,18 +363,21 @@ class SurfaceCacheRenderer {
      */
     reset() {
         this.world.reset();
+        this.meshlets.reset();
         this._clear = true;
     }
 
     /**
-     * Updates the cache for a frame, and binds the light of the surfaces the camera sees for the lit
-     * shaders.
+     * Updates the cache for a frame, and gathers the light of the surfaces the camera sees.
      *
-     * @param {Texture} depthTexture - The linear depth of the prepass.
+     * @param {Texture} depthTexture - The linear depth of the scene, or its reciprocal, as the camera sees
+     * it from where it is now.
+     * @param {boolean} reciprocal - True when the texture holds the reciprocal.
      */
-    update(depthTexture) {
+    update(depthTexture, reciprocal) {
         if (this._clear) {
             this._clear = false;
+            this._stillFrames = 0;
             this.lookupBuffer.clear();
             this.patchBuffer.clear();
             this.ringBuffer.clear();
@@ -316,11 +386,13 @@ class SurfaceCacheRenderer {
 
         this._frame = (this._frame + 1) % 0x800000;
         this._collectScene();
-        this.world.update(this._meshInstances, this.buildBudget);
-        this._updateView(depthTexture);
+        this._updateWorld();
+        this._updateView(depthTexture, reciprocal);
         this._updateLights();
         this._updateSky();
         this._updateLightChange();
+        this._updateChanged();
+        this._updateStill();
 
         const { world, _dispatch: dispatch } = this;
         const [width, height] = [this._screenSize[1], this._screenSize[2]];
@@ -342,6 +414,8 @@ class SurfaceCacheRenderer {
         };
         push(this._ringPasses[0], 1);
         this._evictParams[0] = this.maxAge;
+        // what was out of demand when something changed no longer holds
+        this._evictParams[1] = Math.min(this._stillFrames, SC_STILL_AGE);
         pushIndirect(this._evictPass, 0);
         pushIndirect(this._defragmentPass, 1);
         push(this._ringPasses[1], 1);
@@ -349,6 +423,11 @@ class SurfaceCacheRenderer {
         // the patches the camera sees
         this._allocatePass.setParameter('scDepth', depthTexture);
         push(this._allocatePass, Math.ceil(width / 16), Math.ceil(height / 16));
+        if (this.view[7] < 0.5) {
+            // those it would see if it turned. An orthographic one has no point to look from
+            world.bind(this._aroundPass);
+            push(this._aroundPass, SC_AROUND_RAYS / 64);
+        }
         push(this._ringPasses[2], 1);
 
         // their light
@@ -359,12 +438,12 @@ class SurfaceCacheRenderer {
         }
         const estimate = this._estimateParams;
         estimate[0] = this.rays;
-        // a short history while the lights change, for the cache to follow them
-        estimate[1] = math.lerp(this.history, Math.min(this.history, 8), Math.min(this._lightChange * 10, 1));
+        this._updateHistory();
         estimate[2] = this.maxRadiance;
         estimate[3] = this.bounceAllocation ? 1 : 0;
         this._estimateLights[1] = this._punctualCount[0] > 0 ? 1 : 0;
         this._estimateLights[2] = this.bounce;
+        this._estimateLights[3] = this.guiding ? 1 : 0;
         world.bind(this._estimatePass);
         pushIndirect(this._estimatePass, 0, this._selectedArgumentBuffer);
         pushIndirect(this._filterPass, 0);
@@ -381,7 +460,52 @@ class SurfaceCacheRenderer {
             push(denoise, Math.ceil(width / 8), Math.ceil(height / 8));
         }
 
+        // materials can read it only in the next frame, when the number of steps may be another one
+        this.screenTexture = this.denoiseSteps & 1 ? second : first;
+
         this.device.computeDispatch(dispatch, 'SurfaceCache');
+    }
+
+    /**
+     * Brings what the rays see up to date with the scene.
+     *
+     * @private
+     */
+    _updateWorld() {
+        const { world, meshlets } = this;
+        const deadline = performance.now() + this.buildBudget;
+        meshlets.update(world, this.cameraComponent.entity.getPosition(), this.patchSize, this.reach, deadline);
+        world.viewpoint = this.cameraComponent.entity.getPosition();
+        world.update(this._meshInstances, meshlets, deadline);
+        world.emissive[2] = meshlets.error;
+
+        // The light of what stood in for the instances while they were loading is not worth keeping. Those which
+        // come and go as the camera moves are few
+        const changes = world.takeChanges();
+        if (meshlets.selected && changes > SC_CHANGED_PART) {
+            this._changedFrames = SC_CHANGED_FRAMES;
+        } else if (this._changedFrames > 0) {
+            this._changedFrames--;
+        }
+    }
+
+    /**
+     * How far the finest cascade reaches from the camera along each axis.
+     *
+     * @type {number}
+     */
+    get reach() {
+        return (this.gridSize[0] / 2 - 1) * this.patchSize;
+    }
+
+    /**
+     * The distance at which the light of the cache has made way for that of the environment, along each axis, or 0
+     * when it just ends there. Only large scenes go on beyond the last cascade.
+     *
+     * @type {number}
+     */
+    get fadeDistance() {
+        return this.meshlets.selected ? this.reach * 2 ** (this.gridSize[1] - 1) : 0;
     }
 
     /**
@@ -406,10 +530,11 @@ class SurfaceCacheRenderer {
     }
 
     /**
-     * @param {Texture} depthTexture - The depth of the prepass.
+     * @param {Texture} depthTexture - The depth of the scene.
+     * @param {boolean} reciprocal - True when the texture holds the reciprocal of the depth.
      * @private
      */
-    _updateView(depthTexture) {
+    _updateView(depthTexture, reciprocal) {
         const { camera, entity } = this.cameraComponent;
         const position = entity.getPosition();
         const { grid, gridSize, view, downsample } = this;
@@ -444,6 +569,10 @@ class SurfaceCacheRenderer {
         this._screenSize[0] = downsample;
         this._screenSize[1] = width;
         this._screenSize[2] = height;
+        this._screenSize[3] = reciprocal ? 1 : 0;
+        this.litSize[0] = depthTexture.width / downsample;
+        this.litSize[1] = depthTexture.height / downsample;
+        this.litSize[2] = (Math.floor(downsample / 2) + 0.5) / downsample;
         for (const texture of this._screenTextures) {
             if (texture.width !== width || texture.height !== height) {
                 texture.resize(width, height);
@@ -485,19 +614,64 @@ class SurfaceCacheRenderer {
                 punctual[o + 10] = -_axis.z;
                 punctual[o + 11] = spot ? light._outerConeAngleCos : -1;
                 punctual[o + 12] = light._innerConeAngleCos;
+                this._updatePunctualChange(light, punctual, o);
             }
         }
         this._estimateLights[0] = directionalCount;
         this._punctualCount[0] = punctualCount;
+
+        for (const [light, known] of this._knownLights) {
+            if (known.frame !== this._frame) {
+                this.world.changes.addLight(known.position, known.spread, known.amount, true);
+                this._knownLights.delete(light);
+            }
+        }
     }
 
     /**
-     * Compares the lights to those of the last frame.
+     * Tells the patches how much of what the surfaces bounce of a light other than a directional one changed.
+     *
+     * @param {Light} light - The light.
+     * @param {Float32Array} data - Holds it as the passes read it.
+     * @param {number} o - Where.
+     * @private
+     */
+    _updatePunctualChange(light, data, o) {
+        const { changes } = this.world;
+        let known = this._knownLights.get(light);
+        if (!known) {
+            known = { position: new Vec3(), direction: new Vec3(), spread: 0, amount: 0, frame: 0 };
+            this._knownLights.set(light, known);
+        }
+
+        // Mostly from surfaces some way off, which reflect a part of it. Up to that distance it hardly falls off
+        const range = data[o + 3];
+        const spread = range * 0.3;
+        const luminance = data[o + 4] * 0.2126 + data[o + 5] * 0.7152 + data[o + 6] * 0.0722;
+        const amount = luminance * 0.1 * (data[o + 7] > 0.5 ? 16 : spread * spread);
+        _position.set(data[o], data[o + 1], data[o + 2]);
+        _axis.set(data[o + 8], data[o + 9], data[o + 10]);
+        const change = Math.abs(amount - known.amount);
+        if (change > 0) {
+            changes.addLight(_position, spread, change, change > 0.5 * Math.max(amount, known.amount));
+        }
+        const turned = data[o + 11] > -1 ? _axis.distance(known.direction) : 0;
+        const moved = Math.min(_position.distance(known.position) / Math.max(spread, 1e-3) + turned, 1);
+        if (known.amount > 0) changes.addLight(_position, spread, moved * amount, false);
+        known.position.copy(_position);
+        known.direction.copy(_axis);
+        known.spread = spread;
+        known.amount = amount;
+        known.frame = this._frame;
+    }
+
+    /**
+     * Compares the sky and the directional lights to those of the last frame.
      *
      * @private
      */
     _updateLightChange() {
-        const { _lightState: state, _directional: directional, _punctual: punctual } = this;
+        const { _lightState: state, _directional: directional } = this;
         let change = 0;
         let total = 0;
         let index = 0;
@@ -513,22 +687,85 @@ class SurfaceCacheRenderer {
                 add(directional[o + axis] * luminance);
             }
         }
-        for (let i = 0; i < SC_MAX_PUNCTUAL; i++) {
-            for (let channel = 0; channel < 3; channel++) {
-                add(i < this._punctualCount[0] ? punctual[i * 16 + 4 + channel] : 0);
-            }
-        }
         for (let i = 0; i < 3; i++) {
             add(this._sky[0] ? this._sky[2] : this._skyColor[i]);
         }
-        // the luminance of the lamps, and the sum of the channels of the others
-        const lamps = _lamps;
-        lamps.change = lamps.total = 0;
-        this.world.addLampChange(this.cameraComponent.entity.getPosition(), lamps);
-        change += lamps.change * 3;
-        total += lamps.total * 3;
-        this._lightChange = Math.max(this._lightChange * 0.93, total > 0 ? change / total : 0);
-        if (this._lightChange < 1e-4) this._lightChange = 0;
+
+        // Turned on or off, or another time of the day: the patches start over. When they change little by little, the
+        // history gets shorter instead
+        const part = total > 0 ? change / total : 0;
+        if (part > SC_SWITCHED_PART) {
+            this._switchFrames = SC_SWITCH_FRAMES;
+            this._switchedPart = part;
+            this._lightChange = 0;
+        } else {
+            if (this._switchFrames > 0) this._switchFrames--;
+            this._lightChange = Math.max(this._lightChange * 0.93, part);
+            if (this._lightChange < 1e-4) this._lightChange = 0;
+        }
+    }
+
+    /**
+     * Has the patches forget the light which changed.
+     *
+     * @private
+     */
+    _updateChanged() {
+        const { changes } = this.world;
+        changes.update(this.cameraComponent.entity.getPosition());
+        this._changedParams[0] = this._switchFrames > 0 ? this._switchedPart : 0;
+        this._changedParams[1] = changes.count;
+    }
+
+    /**
+     * Counts the frames nothing changed for which the light of the whole scene depends on.
+     *
+     * @private
+     */
+    _updateStill() {
+        const { scene, world, _lastLights: last } = this;
+        let index = 0;
+        let same = true;
+        const compare = (values) => {
+            for (let i = 0; i < values.length; i++) {
+                same &&= last[index] === values[i];
+                last[index++] = values[i];
+            }
+        };
+        compare(this._directional);
+        compare(this._sky);
+        compare(this._skyColor);
+        compare(scene._skyboxRotationMat3.data);
+        same &&= this._lastAtlas === scene.envAtlas;
+        this._lastAtlas = scene.envAtlas;
+
+        // while the camera moves through a large scene, it always waits for some mesh far away
+        const loading = world.pending > 0 && !this.meshlets.selected;
+        const changes = world.touched || loading || this._changedFrames > 0 || this._switchFrames > 0 || this._lightChange > 0;
+        world.touched = false;
+        this._stillFrames = same && !changes ? this._stillFrames + 1 : 0;
+    }
+
+    /**
+     * Updates how many times each patch traced rays its light is accumulated over.
+     *
+     * @private
+     */
+    _updateHistory() {
+        const { _historyParams: params, _stillFrames: still } = this;
+
+        // a short history while the lights change, for the cache to follow them
+        const history = this._changedFrames > 0 ? Math.min(this.history, SC_CHANGED_HISTORY) : this.history;
+        params[0] = math.lerp(history, Math.min(history, 8), Math.min(this._lightChange * 10, 1));
+        params[1] = Math.min(params[0], SC_UNSEEN_HISTORY);
+        params[2] = 0;
+        params[3] = 64;
+        if (still > SC_STILL_FRAMES) {
+            // the light was still finding its way after the last change, so that part is forgotten
+            params[0] = math.clamp(still / 3, history, history * SC_STILL_HISTORY);
+            params[2] = 1;
+            params[3] = 256;
+        }
     }
 
     /** @private */

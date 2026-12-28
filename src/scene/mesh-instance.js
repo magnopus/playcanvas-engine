@@ -944,7 +944,7 @@ class MeshInstance {
 
                 toWorldSpace = true;
                 this._aabbVer = this.node._aabbVer;
-                this._aabbMeshVer = this.mesh._aabbVer;
+                this._aabbMeshVer = this.mesh?._aabbVer;
             }
         }
 

@@ -726,6 +726,15 @@ class FramePassCameraFrame extends FramePass {
         // regardless of the orientation of the target render target - the compose pass flips its
         // sampling when needed to store the requested orientation in the target render target.
         this.rt = this.createRenderTarget('SceneColor', true, options.stencil, options.samples, sceneTextures);
+
+        // The scene pass gives it the size of the frame, but the meshlets are culled before that, for the
+        // resolution of this render target. A lost WebGPU device has no back buffer.
+        const resizeSource = targetRenderTarget ?? device.backBuffer ?? device;
+        const { rect } = cameraComponent.camera;
+        this.rt.resize(
+            Math.max(Math.floor(resizeSource.width * this._renderTargetScale * rect.z), 1),
+            Math.max(Math.floor(resizeSource.height * this._renderTargetScale * rect.w), 1)
+        );
         this.sceneTexture = this.rt.colorBuffer;
 
         if (this.sceneDepthTexture) {

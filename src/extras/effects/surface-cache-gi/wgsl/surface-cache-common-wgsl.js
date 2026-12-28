@@ -1,5 +1,5 @@
 import {
-    SC_EMPTY, SC_LEAF, SC_MATERIAL_ALBEDO_MAP, SC_MATERIAL_EMISSIVE_MAP, SC_MATERIAL_TWO_SIDED, SC_STACK
+    SC_EMPTY, SC_LEAF, SC_MATERIAL_ALBEDO_MAP, SC_MATERIAL_BAKED, SC_MATERIAL_EMISSIVE_MAP, SC_MATERIAL_TWO_SIDED, SC_STACK
 } from '../constants.js';
 
 /**
@@ -107,23 +107,26 @@ fn scFrame() -> u32 {
     return u32(uniform.scGridSize.w);
 }
 
-// The history of the patches the camera does not see, at most.
-const SC_UNSEEN_HISTORY = 16.0;
+// For how many frames patches which left the view keep the history of those in view.
+const SC_RECENTLY_SEEN = 256u;
+// After how many frames out of demand patches rest: they keep their light, but trace no rays.
+const SC_RESTING = 128u;
 
-// The frames between those a patch traces rays in. Patches take turns once their light settled, the ones the
-// camera does not see, which only matter through the light they bounce, sooner. When the light changes, their
-// history gets shorter and they are back to every frame.
-fn scInterval(count: f32, seen: bool) -> u32 {
-    if (count <= select(8.0, 32.0, seen)) {
-        return 1u;
-    }
-    return select(4u, 2u, seen && count < 64.0);
+// Whether what the uniform rays of a patch bring varies much relative to its mean, given ScPatch.guideShape. Its light
+// then comes from few directions, or none of its rays found any yet. Otherwise it comes from all over.
+fn scIsVaried(guideShape: vec4f) -> bool {
+    return guideShape.w >= 4.0 * guideShape.z * guideShape.z;
 }
 
 // Whether the camera sees a patch, given the frame it was last found at a pixel. The passes only look at
 // some of the pixels, so that is not every frame.
 fn scIsSeen(seen: u32) -> bool {
     return seen != 0u && scFrame() - seen < 16u;
+}
+
+// Whether the camera would see a patch if it turned, given that frame. See aroundWGSL.
+fn scIsAround(around: f32) -> bool {
+    return around > 0.0 && f32(scFrame()) - around < 128.0;
 }
 
 fn scRingMask() -> u32 {
@@ -210,7 +213,17 @@ struct ScPatch {
     filtered: array<vec4f, 3>,
     // x = the recent mean of the luminance of the light, y = its variance, zw = how much of the first two
     // directional lights reaches the patch
-    stats: vec4f
+    stats: vec4f,
+    // where much of the light comes from, which rays are aimed at: xyz = the mean of the points it came from, w = the
+    // light, 0 when not known. See ScLobe
+    guide: vec4f,
+    // x = the mean cosine between the light and the direction to the point, y = the number of samples, z = the recent
+    // mean of what a uniform ray brings, w = that of its square
+    guideShape: vec4f,
+    // x = the part of the filtered light which is shown, less than 1 where it is likely noise. All of it bounces. y = the
+    // frame a ray from the camera last found the patch, whichever way the camera looks, 0 for never. z = the frame it last
+    // forgot light because something changed, 0 for never
+    shown: vec4f
 }
 `;
 
@@ -295,8 +308,8 @@ fn scAllocate(index: u32, cascade: i32, position: vec3f, normal: vec3f, seen: u3
         return;
     }
     let head = atomicAdd(&scRing[0], 1u);
-    // the last quarter is for the patches the camera sees
-    let limit = select(scRingMask(), scRingMask() / 4u * 3u, seen == 0u);
+    // the last part is for the patches the camera sees
+    let limit = select(scRingMask(), scRingMask() / 8u * 7u, seen == 0u);
     if (head - atomicLoad(&scRing[1]) > limit) {
         atomicSub(&scRing[0], 1u);
         atomicStore(&scLookup[index], SC_NULL);
@@ -314,8 +327,15 @@ fn scAllocate(index: u32, cascade: i32, position: vec3f, normal: vec3f, seen: u3
     }
     var count = 0.0;
     var stats = vec4f(0.0);
+    var guide = vec4f(0.0);
+    var guideShape = vec4f(0.0);
     if (source != 0u) {
+        guide = scPatches[source - 1u].guide;
+        guideShape = scPatches[source - 1u].guideShape;
+        // without what is likely noise, which would spread to all patches made from this one
+        let part = scPatches[source - 1u].shown.x;
         light = scPatches[source - 1u].filtered;
+        light = array<vec4f, 3>(light[0] * part, light[1] * part, light[2] * part);
         stats = scPatches[source - 1u].stats;
         stats.y = 0.0;
         count = 4.0;
@@ -330,6 +350,9 @@ fn scAllocate(index: u32, cascade: i32, position: vec3f, normal: vec3f, seen: u3
     scPatches[slot].light = light;
     scPatches[slot].filtered = light;
     scPatches[slot].stats = stats;
+    scPatches[slot].guide = guide;
+    scPatches[slot].guideShape = guideShape;
+    scPatches[slot].shown = vec4f(1.0, 0.0, 0.0, 0.0);
     atomicStore(&scLookup[index], slot + 1u);
 }
 `;
@@ -364,7 +387,8 @@ const SC_NO_HIT: u32 = 0xffffffffu;
 // the offsets of the leaves of the top level, the instances, the materials and the emissive triangles in
 // scWorld
 uniform scWorldLayout: vec4f;
-// x = the number of emissive triangles, y = the offset of the tree over them in scWorld
+// x = the number of emissive triangles, y = the offset of the tree over them in scWorld, z = how far the
+// triangles can be off the surfaces the camera sees
 uniform scWorldEmissive: vec4f;
 
 // all of the world, see SurfaceCacheWorld for the layout
@@ -428,6 +452,14 @@ fn scMaterialMap(uv: vec2f, layer: f32) -> vec4f {
     return vec4f(texel.rgb * texel.rgb, texel.a);
 }
 
+fn scIsBaked(m: ScMaterial) -> bool {
+    return (u32(m.flags) & ${SC_MATERIAL_BAKED}u) != 0u;
+}
+
+fn scUnpackRgb9e5(word: u32) -> vec3f {
+    return vec3f((vec3u(word) >> vec3u(0u, 9u, 18u)) & vec3u(511u)) * exp2(f32(word >> 27u) - 24.0);
+}
+
 fn scMaterialEmissive(m: ScMaterial, uv: vec2f) -> vec3f {
     if ((u32(m.flags) & ${SC_MATERIAL_EMISSIVE_MAP}u) != 0u) {
         return m.emissive * scMaterialMap(uv, m.layers.y).rgb;
@@ -435,9 +467,14 @@ fn scMaterialEmissive(m: ScMaterial, uv: vec2f) -> vec3f {
     return m.emissive;
 }
 
-// whether the opacity map of an instance cuts a point of a triangle out
+// Whether the opacity map of an instance cuts a point of a triangle out. A baked triangle only knows how much
+// of it is left, so it stops that share of the rays.
 fn scIsCutOut(instance: u32, triangle: u32, barycentric: vec2f) -> bool {
     let m = scGetMaterial(scWorld[u32(uniform.scWorldLayout.y) + instance * 4u + 3u].z);
+    if (scIsBaked(m)) {
+        let random = scHash(bitcast<u32>(barycentric.x) ^ scHash(bitcast<u32>(barycentric.y)));
+        return random % 255u >= scWorld[triangle].w >> 24u;
+    }
     return scMaterialMap(scMaterialUv(m, scTriangleUv(triangle, barycentric)), m.layers.x).a < m.cutoff;
 }
 
@@ -456,6 +493,8 @@ struct ScRay {
     hit: ScHit,
     // whether any surface will do
     anyHit: bool,
+    // whether it starts at a patch, see scStartRay
+    leaving: bool,
     done: bool,
 
     // the entries on the stack, and the node or leaf to visit next
@@ -466,13 +505,19 @@ struct ScRay {
     inside: bool,
     instance: u32,
     cutout: bool,
+    // how far the ray passes through its backs
+    passed: f32,
     nodeBase: u32,
     triangleBase: u32
 }
 
 // Starts a ray, looking for the closest surface along it, or with anyHit any surface. The distance of the
 // hit is in lengths of the direction, tMax when there is none.
-fn scStartRay(ray: ptr<function, ScRay>, origin: vec3f, direction: vec3f, tMax: f32, anyHit: bool) {
+//
+// The patches are on the surfaces the camera sees, and the coarse triangles which stand for those in large scenes can
+// be in front of them. So a ray leaving a patch passes through the backs of triangles which are about as close
+// as those are inaccurate.
+fn scStartRay(ray: ptr<function, ScRay>, origin: vec3f, direction: vec3f, tMax: f32, anyHit: bool, leaving: bool) {
     let safe = select(direction, vec3f(1e-8), abs(direction) < vec3f(1e-8));
     ray.origin = origin;
     ray.direction = safe;
@@ -482,6 +527,7 @@ fn scStartRay(ray: ptr<function, ScRay>, origin: vec3f, direction: vec3f, tMax: 
     ray.localInverse = 1.0 / safe;
     ray.hit = ScHit(tMax, SC_NO_HIT, 0u, vec2f(0.0), false);
     ray.anyHit = anyHit;
+    ray.leaving = leaving;
     ray.done = false;
     ray.top = 0u;
     ray.node = 0u;
@@ -561,8 +607,10 @@ fn scAdvanceRay(ray: ptr<function, ScRay>, steps: u32) {
                 ray.localOrigin = vec3f(dot(r0, p), dot(r1, p), dot(r2, p));
                 ray.localDirection = vec3f(dot(r0.xyz, ray.direction), dot(r1.xyz, ray.direction), dot(r2.xyz, ray.direction));
                 ray.localInverse = 1.0 / select(ray.localDirection, vec3f(1e-8), abs(ray.localDirection) < vec3f(1e-8));
-                ray.instance = w3.x & 0x7fffffffu;
+                ray.instance = w3.x & 0x7fffffu;
                 ray.cutout = (w3.x & 0x80000000u) != 0u;
+                let code = (w3.x >> 23u) & 255u;
+                ray.passed = select(0.0, exp2((f32(code) - 1.0) / 8.0 - 10.0), ray.leaving && code != 0u);
                 ray.node = w3.y;
                 ray.nodeBase = w3.z;
                 ray.triangleBase = w3.w;
@@ -578,7 +626,7 @@ fn scAdvanceRay(ray: ptr<function, ScRay>, steps: u32) {
             let s = ray.localOrigin - bitcast<vec3f>(w0.xyz);
             let q = cross(s, e1);
             let uvt = vec3f(dot(s, h), dot(ray.localDirection, q), dot(e2, q)) / det;
-            if (det != 0.0 && uvt.x >= 0.0 && uvt.y >= 0.0 && uvt.x + uvt.y <= 1.0 && uvt.z > 0.0 && uvt.z < ray.hit.t) {
+            if (det != 0.0 && uvt.x >= 0.0 && uvt.y >= 0.0 && uvt.x + uvt.y <= 1.0 && uvt.z > select(0.0, ray.passed, det < 0.0) && uvt.z < ray.hit.t) {
                 if (!ray.cutout || !scIsCutOut(ray.instance, o, uvt.xy)) {
                     ray.hit = ScHit(uvt.z, ray.instance, o, uvt.xy, det < 0.0);
                     if (ray.anyHit) {
@@ -622,7 +670,7 @@ fn scAdvanceRay(ray: ptr<function, ScRay>, steps: u32) {
 
 fn scTrace(origin: vec3f, direction: vec3f, tMax: f32, anyHit: bool) -> ScHit {
     var ray: ScRay;
-    scStartRay(&ray, origin, direction, tMax, anyHit);
+    scStartRay(&ray, origin, direction, tMax, anyHit, false);
     scAdvanceRay(&ray, 4096u);
     return ray.hit;
 }
@@ -650,6 +698,14 @@ fn scGetSurface(hit: ScHit, origin: vec3f, direction: vec3f) -> ScSurface {
         return surface;
     }
 
+    surface.lampArea = bitcast<f32>(info.w);
+    if (scIsBaked(m)) {
+        let color = unpack4x8unorm(scWorld[hit.triangle].w).rgb;
+        surface.albedo = min(color * color, vec3f(0.95));
+        surface.emissive = scUnpackRgb9e5(scWorld[hit.triangle + 1u].w);
+        return surface;
+    }
+
     let uv = scMaterialUv(m, scTriangleUv(hit.triangle, hit.barycentric));
     surface.albedo = m.albedo;
     if ((u32(m.flags) & ${SC_MATERIAL_ALBEDO_MAP}u) != 0u) {
@@ -660,7 +716,6 @@ fn scGetSurface(hit: ScHit, origin: vec3f, direction: vec3f) -> ScSurface {
     // light bounces between surfaces reflecting all of it forever
     surface.albedo = min(surface.albedo, vec3f(0.95));
     surface.emissive = scMaterialEmissive(m, uv);
-    surface.lampArea = bitcast<f32>(info.w);
     return surface;
 }
 `;
@@ -755,10 +810,11 @@ fn scPickEmissive(position: vec3f, normal: vec3f, random: f32, probability: ptr<
 // Rays over the hemisphere and samples of the lamps both find an emissive surface, so the two share it:
 // close to a large lamp the rays are the better ones, and further away the samples. Any split is correct
 // as long as both agree on it, so instead of the actual densities, those of the rays are compared to
-// sampling the one lamp evenly, by the power heuristic. This is the share of the samples.
+// sampling the one lamp evenly, by the power heuristic. This is the share of the samples, which is none for
+// what is not sampled.
 fn scEmissiveWeight(rays: f32, d2: f32, cosine: f32, lampArea: f32) -> f32 {
     let ratio = rays / (2.0 * SC_PI) * cosine * lampArea / d2;
-    return 1.0 / (1.0 + ratio * ratio);
+    return select(1.0 / (1.0 + ratio * ratio), 0.0, lampArea <= 0.0);
 }
 
 struct ScEmissiveSample {
@@ -802,11 +858,16 @@ fn scSampleLamp(position: vec3f, normal: vec3f, random: vec3f, rays: f32) -> ScE
         return ScEmissiveSample(vec3f(0.0), direction, distance);
     }
 
-    let uv0 = unpack2x16float(d.x);
-    let uv = uv0 + (unpack2x16float(b.w) - uv0) * barycentric.x + (unpack2x16float(c.w) - uv0) * barycentric.y;
+    var emissive: vec3f;
+    if (scIsBaked(m)) {
+        emissive = scUnpackRgb9e5(d.x);
+    } else {
+        let uv0 = unpack2x16float(d.x);
+        let uv = uv0 + (unpack2x16float(b.w) - uv0) * barycentric.x + (unpack2x16float(c.w) - uv0) * barycentric.y;
+        emissive = scMaterialEmissive(m, scMaterialUv(m, uv));
+    }
     let weight = scEmissiveWeight(rays, d2, facing / length(cross(e1, e2)), bitcast<f32>(a.w));
-    let light = scMaterialEmissive(m, scMaterialUv(m, uv)) * (facing * 0.5 / (d2 * probability) * weight);
-    return ScEmissiveSample(light, direction, distance);
+    return ScEmissiveSample(emissive * (facing * 0.5 / (d2 * probability) * weight), direction, distance);
 }
 
 // The same, picked out of a few by the light they bring. This evens out what the bounds of the tree leave,
@@ -838,7 +899,8 @@ fn scSampleEmissive(position: vec3f, normal: vec3f, random: f32, rays: f32) -> S
 export const viewWGSL = /* wgsl */`
 // [0] = xyz the position of the camera, w = the far clip distance; [1] = xyz its forward direction,
 // w = 1 when orthographic; [2] and [3] = xyz its right and up directions scaled to the edge of the
-// view, w = the offset of the center of the view
+// view, w = the offset of the center of the view. It is the view the depth was rendered with, which for
+// the lit materials can be that of the last frame.
 uniform scView: array<vec4f, 4>;
 
 fn scViewPosition(uv: vec2f, z: f32) -> vec3f {
@@ -855,9 +917,13 @@ fn scViewPosition(uv: vec2f, z: f32) -> vec3f {
  */
 export const depthWGSL = /* wgsl */`
 var scDepth: texture_2d<uff>;
+// x = the size of a block of pixels, yz = the number of blocks, w = 1 when the depth is stored as its
+// reciprocal
+uniform scScreenSize: vec4f;
 
 fn scDepthAt(pixel: vec2i) -> f32 {
-    return textureLoad(scDepth, clamp(pixel, vec2i(0), vec2i(textureDimensions(scDepth)) - 1), 0).r;
+    let depth = textureLoad(scDepth, clamp(pixel, vec2i(0), vec2i(textureDimensions(scDepth)) - 1), 0).r;
+    return select(depth, 1.0 / max(depth, 1e-12), uniform.scScreenSize.w > 0.5);
 }
 
 fn scDepthIsSurface(z: f32) -> bool {

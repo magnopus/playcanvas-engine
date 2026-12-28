@@ -22,19 +22,18 @@ class FramePassSurfaceCache extends FramePass {
     /**
      * @param {GraphicsDevice} device - The graphics device.
      * @param {SurfaceCacheRenderer} renderer - The surface cache.
-     * @param {Texture} depthTexture - The linear depth of the prepass.
-     * @param {() => void} bind - Binds the light of the cache for the lit shaders.
+     * @param {Texture} depthTexture - The linear depth of the scene, or its reciprocal.
+     * @param {boolean} reciprocal - True when the texture holds the reciprocal.
      */
-    constructor(device, renderer, depthTexture, bind) {
+    constructor(device, renderer, depthTexture, reciprocal) {
         super(device);
         this.renderer = renderer;
         this.depthTexture = depthTexture;
-        this.bind = bind;
+        this.reciprocal = reciprocal;
     }
 
     execute() {
-        this.renderer.update(this.depthTexture);
-        this.bind();
+        this.renderer.update(this.depthTexture, this.reciprocal);
     }
 }
 
@@ -49,12 +48,10 @@ class RenderPassSurfaceCacheDebug extends RenderPassShaderQuad {
     /**
      * @param {GraphicsDevice} device - The graphics device.
      * @param {SurfaceCacheRenderer} renderer - The surface cache.
-     * @param {Texture} depthTexture - The linear depth of the prepass.
      */
-    constructor(device, renderer, depthTexture) {
+    constructor(device, renderer) {
         super(device);
         this.renderer = renderer;
-        this.depthTexture = depthTexture;
         this.params = new Float32Array(4);
 
         const chunks = ShaderChunks.get(device, SHADERLANGUAGE_WGSL);
@@ -72,7 +69,8 @@ class RenderPassSurfaceCacheDebug extends RenderPassShaderQuad {
         const { renderer, params } = this;
         const { scope } = this.device;
         params[0] = renderer.debugMode;
-        params[1] = renderer.downsample;
+        params[1] = this.renderTarget.width;
+        params[2] = this.renderTarget.height;
         renderer.world.bindGlobal();
         scope.resolve('scDebug').setValue(params);
         scope.resolve('scGrid').setValue(renderer.grid);
@@ -80,7 +78,6 @@ class RenderPassSurfaceCacheDebug extends RenderPassShaderQuad {
         scope.resolve('scPatches').setValue(renderer.patchBuffer);
         scope.resolve('scLookup').setValue(renderer.lookupBuffer);
         scope.resolve('scRing').setValue(renderer.ringBuffer);
-        scope.resolve('scDepth').setValue(this.depthTexture);
         super.execute();
     }
 }

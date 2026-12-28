@@ -64,7 +64,7 @@ class SurfaceCacheLampProbe {
         const { world } = this;
         const count = world.emissiveCount;
         if (this._version !== world.emissiveVersion) {
-            if (!world.settled) return;
+            if (!world.lampsSettled) return;
             this._version = world.emissiveVersion;
             this._next = 0;
         }

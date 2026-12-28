@@ -7,6 +7,23 @@ import { restoreMeshletRecords } from '../../parsers/glb/extensions/mag-meshlets
  */
 
 /**
+ * A resource and the components which place it.
+ *
+ * @typedef {{ resource: MeshletResource, components: MeshletComponent[] }} MeshletResourceGroup
+ */
+
+/**
+ * @param {MeshletResourceGroup} group - The group.
+ * @returns {{ url: string, credentials: RequestCredentials|null }|null} Where the records of the resource
+ * can be fetched from, or null when it did not come from an asset with a file.
+ */
+const getSource = (group) => {
+    const component = group.components[0];
+    const url = component._assetReference.asset?.getFileUrl();
+    return url ? { url, credentials: component._effectiveFetchOptions?.credentials ?? null } : null;
+};
+
+/**
  * Releases the CPU meshlet records of resources whose worlds have uploaded them, and fetches them
  * back from the resource's GLB when a rebuild or a reader needs them again.
  *
@@ -72,28 +89,31 @@ class MeshletRecordStore {
      * Releases a resource group's meshlet records when they can be fetched back: the resource
      * came from an asset with a file URL. A direct resource has nowhere to reload from.
      *
-     * @param {{ resource: MeshletResource, components: MeshletComponent[] }} group - The group.
+     * @param {MeshletResourceGroup} group - The group.
      */
     release(group) {
-        const component = group.components[0];
-        const url = component._assetReference.asset?.getFileUrl();
-        if (!url || !group.resource.recordsResident) return;
-        this.sources.set(group.resource, { url, credentials: component._effectiveFetchOptions?.credentials ?? null });
+        const source = getSource(group);
+        if (!source || !group.resource.recordsResident) return;
+        this.sources.set(group.resource, source);
         group.resource.releaseRecords();
     }
 
     /**
      * Starts fetching a released resource's records back, once.
      *
-     * @param {MeshletResource} resource - The resource.
+     * @param {MeshletResourceGroup} group - The group.
      */
-    restore(resource) {
+    restore(group) {
+        const { resource } = group;
         if (this._restoring.has(resource)) return;
-        const source = this.sources.get(resource);
+
+        // the source is forgotten while nothing places the resource, which can be placed again
+        const source = this.sources.get(resource) ?? getSource(group);
         if (!source) {
             Debug.error('MeshletComponentSystem: a resource\'s meshlet records were released with no source to restore them from.');
             return;
         }
+        this.sources.set(resource, source);
         const settle = () => {
             if (!this._onSettled) return;
             this._restoring.delete(resource);

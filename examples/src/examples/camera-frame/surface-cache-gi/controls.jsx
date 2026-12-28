@@ -6,6 +6,7 @@ import {
     SelectInput,
     SliderInput
 } from '@playcanvas/pcui/react';
+import { useEffect, useState } from 'react';
 
 import { TONEMAP_ACES, TONEMAP_AGX, TONEMAP_LINEAR } from 'playcanvas';
 
@@ -19,6 +20,16 @@ import { TONEMAP_ACES, TONEMAP_AGX, TONEMAP_LINEAR } from 'playcanvas';
  * @returns {ReactElement} The control panel.
  */
 export function Controls({ observer }) {
+    // known once the example created its device
+    const [hdrSupported, setHdrSupported] = useState(observer.get('data.hdrSupported') ?? false);
+
+    useEffect(() => {
+        const update = () => setHdrSupported(observer.get('data.hdrSupported') ?? false);
+        const event = observer.on('*:set', update);
+        update();
+        return () => event.unbind();
+    }, [observer]);
+
     return (
         <>
             <Panel headerText='Scene'>
@@ -32,7 +43,9 @@ export function Controls({ observer }) {
                             { v: 'gallery', t: 'Gallery (emissive)' },
                             { v: 'atrium', t: 'Atrium' },
                             { v: 'tunnel', t: 'Tunnel' },
-                            { v: 'bistro', t: 'Bistro (local asset)' }
+                            { v: 'bistro', t: 'Bistro (local asset)' },
+                            { v: 'bistro-meshlets', t: 'Bistro, meshlets (local asset)' },
+                            { v: 'sponza-meshlets', t: 'Sponza, meshlets (local asset)' }
                         ]}
                     />
                 </LabelGroup>
@@ -43,6 +56,14 @@ export function Controls({ observer }) {
                         min={5}
                         max={19}
                         precision={1}
+                    />
+                </LabelGroup>
+                <LabelGroup text={hdrSupported ? 'HDR' : 'HDR (n/a)'}>
+                    <BooleanInput
+                        type='toggle'
+                        enabled={hdrSupported}
+                        binding={new BindingTwoWay()}
+                        link={{ observer, path: 'data.hdr' }}
                     />
                 </LabelGroup>
                 <LabelGroup text='Tonemapping'>
@@ -64,6 +85,13 @@ export function Controls({ observer }) {
                         min={0.25}
                         max={4}
                         precision={2}
+                    />
+                </LabelGroup>
+                <LabelGroup text='Auto Exposure'>
+                    <BooleanInput
+                        type='toggle'
+                        binding={new BindingTwoWay()}
+                        link={{ observer, path: 'data.autoExposure' }}
                     />
                 </LabelGroup>
                 <LabelGroup text='Lights'>
@@ -162,6 +190,13 @@ export function Controls({ observer }) {
                         min={1}
                         max={32}
                         precision={0}
+                    />
+                </LabelGroup>
+                <LabelGroup text='Aim Rays'>
+                    <BooleanInput
+                        type='toggle'
+                        binding={new BindingTwoWay()}
+                        link={{ observer, path: 'data.guiding' }}
                     />
                 </LabelGroup>
                 <LabelGroup text='History'>
